@@ -1,0 +1,6 @@
+{
+  "name": "دستیار پرستاری",
+  "description": "سامانه جامع بالینی و دستیار پرستاری شامل اطلاعات و پروتکل‌های دارویی، یادآورهای بالینی و ثبت گزارش‌های پرستاری.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
