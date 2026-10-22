@@ -75,7 +75,7 @@ fun VerificationHeaderCard(
                         !rawVerifier.contains("علوی") &&
                         !rawVerifier.contains("کتاب مرجع")
 
-                val reviewerText = if (isRealReviewer) " • تاییدکننده: $rawVerifier" else ""
+                val reviewerText = if (isRealReviewer) " • تأیید‌کننده: $rawVerifier" else ""
 
                 Text(
                     text = "منبع: مرجع داروهای ژنریک (۱۰۰۷ صفحه). بازبینی بالینی انسانی انجام نشده است.$reviewerText",

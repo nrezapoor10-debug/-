@@ -2,13 +2,6 @@ package com.example.ui.reports
 
 import android.app.Application
 import android.content.Context
-import android.content.Intent
-import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.AppDatabase
@@ -168,30 +161,27 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
     private val _reportToDelete = MutableStateFlow<ClinicalReport?>(null)
     val reportToDelete: StateFlow<ClinicalReport?> = _reportToDelete.asStateFlow()
 
-    // Speech Recognition (Live Speech Recognizer fa-IR)
-    private val _isListening = MutableStateFlow(false)
-    val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
+    // Isolated Voice Dictation Engine
+    private val _requestKeyboardFocus = MutableStateFlow(false)
+    val requestKeyboardFocus: StateFlow<Boolean> = _requestKeyboardFocus.asStateFlow()
 
-    private val _speechPartialText = MutableStateFlow("")
-    val speechPartialText: StateFlow<String> = _speechPartialText.asStateFlow()
+    fun consumeKeyboardFocus() {
+        _requestKeyboardFocus.value = false
+    }
 
-    private val _speechNote = MutableStateFlow<String?>(null)
-    val speechNote: StateFlow<String?> = _speechNote.asStateFlow()
+    private val voiceDictation = VoiceDictation(
+        onAppendText = { text -> appendToFreeText(text) },
+        onRequestFocusAndKeyboard = { _requestKeyboardFocus.value = true }
+    )
 
+    val isListening: StateFlow<Boolean> = voiceDictation.isListening
+    val speechPartialText: StateFlow<String> = voiceDictation.partialText
+    val speechNote: StateFlow<String?> = voiceDictation.statusMessage
+    val isSpeechPermissionPermanentlyDenied: StateFlow<Boolean> = voiceDictation.isPermissionPermanentlyDenied
     private val _isSpeechEnabled = MutableStateFlow(true)
     val isSpeechEnabled: StateFlow<Boolean> = _isSpeechEnabled.asStateFlow()
 
-    private val _isSpeechPermissionPermanentlyDenied = MutableStateFlow(false)
-    val isSpeechPermissionPermanentlyDenied: StateFlow<Boolean> = _isSpeechPermissionPermanentlyDenied.asStateFlow()
-
-    private var speechRecognizer: SpeechRecognizer? = null
-    private var hasRetriedError5 = false
-    private var hasRetriedError8 = false
-    private var noSpeechTimeoutRunnable: Runnable? = null
-    private val mainHandler = Handler(Looper.getMainLooper())
-
     companion object {
-        private const val NO_SPEECH_TIMEOUT_MS = 15_000L
 
         fun normalizePersianText(input: String): String {
             if (input.isEmpty()) return ""
@@ -228,279 +218,19 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleSpeechRecognition(context: Context) {
-        if (_isListening.value) {
-            stopSpeechRecognition()
-        } else {
-            startSpeechRecognition(context)
-        }
+        voiceDictation.toggle(context)
     }
 
     fun startSpeechRecognition(context: Context) {
-        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-            _isSpeechEnabled.value = false
-            _speechNote.value = "سرویس تشخیص گفتار روی این گوشی در دسترس نیست"
-            return
-        }
-
-        _isSpeechEnabled.value = true
-        _isSpeechPermissionPermanentlyDenied.value = false
-        _isListening.value = true
-        _speechPartialText.value = ""
-        _speechNote.value = "در حال شنیدن… برای توقف دوباره بزنید"
-        hasRetriedError5 = false
-        hasRetriedError8 = false
-
-        startNoSpeechTimer()
-
-        mainHandler.post {
-            if (!_isListening.value) return@post
-            try {
-                if (speechRecognizer == null) {
-                    val recognizer = SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
-                    recognizer.setRecognitionListener(createRecognitionListener(context))
-                    speechRecognizer = recognizer
-                }
-                startListeningInternal(context)
-            } catch (e: Exception) {
-                _isListening.value = false
-                _speechNote.value = "خطای سرویس تشخیص گفتار: ${e.message}"
-                destroyRecognizer()
-            }
-        }
-    }
-
-    private fun startListeningInternal(context: Context) {
-        val recognizer = speechRecognizer ?: return
-        try {
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "fa-IR")
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "fa-IR")
-                putExtra("android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES", arrayOf("fa"))
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-                putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            }
-            recognizer.startListening(intent)
-        } catch (e: Exception) {
-            _isListening.value = false
-            _speechNote.value = "خطای شروع ضبط گفتار: ${e.message}"
-            destroyRecognizer()
-        }
-    }
-
-    private fun createRecognitionListener(context: Context): RecognitionListener {
-        return object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {
-                if (_isListening.value && _speechNote.value != "هنوز صدایی تشخیص داده نشده — میکروفون و اتصال را بررسی کنید") {
-                    _speechNote.value = "در حال شنیدن… برای توقف دوباره بزنید"
-                }
-            }
-
-            override fun onBeginningOfSpeech() {
-                resetNoSpeechTimer()
-                if (_isListening.value) {
-                    _speechNote.value = "در حال شنیدن… برای توقف دوباره بزنید"
-                }
-            }
-
-            override fun onRmsChanged(rmsdB: Float) {}
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {}
-
-            override fun onError(error: Int) {
-                if (!_isListening.value) return
-
-                when (error) {
-                    SpeechRecognizer.ERROR_NO_MATCH,
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
-                        // Silent restart: Android ends session after a short silence; treat as normal
-                        _speechPartialText.value = ""
-                        scheduleSilentRestart(context, 200L)
-                    }
-                    SpeechRecognizer.ERROR_CLIENT -> { // Code 5
-                        _speechPartialText.value = ""
-                        if (!hasRetriedError5) {
-                            hasRetriedError5 = true
-                            recreateRecognizerAndStart(context, 500L)
-                        } else {
-                            _isListening.value = false
-                            cancelNoSpeechTimer()
-                            _speechNote.value = "خطای سرویس تشخیص گفتار (کد 5)"
-                            destroyRecognizer()
-                        }
-                    }
-                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> { // Code 8
-                        _speechPartialText.value = ""
-                        if (!hasRetriedError8) {
-                            hasRetriedError8 = true
-                            recreateRecognizerAndStart(context, 500L)
-                        } else {
-                            _isListening.value = false
-                            cancelNoSpeechTimer()
-                            _speechNote.value = "خطای سرویس تشخیص گفتار (کد 8)"
-                            destroyRecognizer()
-                        }
-                    }
-                    SpeechRecognizer.ERROR_AUDIO -> { // Code 3
-                        _isListening.value = false
-                        _speechPartialText.value = ""
-                        cancelNoSpeechTimer()
-                        _speechNote.value = "مشکل میکروفون (کد 3)"
-                        destroyRecognizer()
-                    }
-                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> { // Code 9
-                        _isListening.value = false
-                        _isSpeechEnabled.value = false
-                        _isSpeechPermissionPermanentlyDenied.value = true
-                        _speechPartialText.value = ""
-                        cancelNoSpeechTimer()
-                        _speechNote.value = "دسترسی میکروفون داده نشده است (کد 9)"
-                        destroyRecognizer()
-                    }
-                    SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
-                    SpeechRecognizer.ERROR_NETWORK,
-                    SpeechRecognizer.ERROR_SERVER,
-                    11 -> { // 1, 2, 4, 11 (ERROR_SERVER_DISCONNECTED)
-                        _isListening.value = false
-                        _speechPartialText.value = ""
-                        cancelNoSpeechTimer()
-                        _speechNote.value = "اتصال به سرویس تشخیص گفتار برقرار نشد (کد $error)"
-                        destroyRecognizer()
-                    }
-                    12, 13 -> { // ERROR_LANGUAGE_NOT_SUPPORTED, ERROR_LANGUAGE_UNAVAILABLE
-                        _isListening.value = false
-                        _speechPartialText.value = ""
-                        cancelNoSpeechTimer()
-                        _speechNote.value = "زبان فارسی روی این گوشی در دسترس نیست (کد $error)"
-                        destroyRecognizer()
-                    }
-                    else -> {
-                        _isListening.value = false
-                        _speechPartialText.value = ""
-                        cancelNoSpeechTimer()
-                        _speechNote.value = "خطای سرویس تشخیص گفتار (کد $error)"
-                        destroyRecognizer()
-                    }
-                }
-            }
-
-            override fun onResults(results: Bundle?) {
-                if (!_isListening.value) return
-                resetNoSpeechTimer()
-
-                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                if (!matches.isNullOrEmpty()) {
-                    val recognized = matches[0]
-                    if (recognized.isNotBlank()) {
-                        appendToFreeText(recognized)
-                    }
-                }
-                _speechPartialText.value = ""
-
-                if (_isListening.value) {
-                    _speechNote.value = "در حال شنیدن… برای توقف دوباره بزنید"
-                    scheduleSilentRestart(context, 200L)
-                }
-            }
-
-            override fun onPartialResults(partialResults: Bundle?) {
-                if (!_isListening.value) return
-                resetNoSpeechTimer()
-                val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                if (!matches.isNullOrEmpty()) {
-                    _speechPartialText.value = matches[0]
-                }
-            }
-
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-        }
-    }
-
-    private fun startNoSpeechTimer() {
-        cancelNoSpeechTimer()
-        noSpeechTimeoutRunnable = Runnable {
-            if (_isListening.value) {
-                _speechNote.value = "هنوز صدایی تشخیص داده نشده — میکروفون و اتصال را بررسی کنید"
-            }
-        }
-        mainHandler.postDelayed(noSpeechTimeoutRunnable!!, NO_SPEECH_TIMEOUT_MS)
-    }
-
-    private fun resetNoSpeechTimer() {
-        if (_isListening.value) {
-            startNoSpeechTimer()
-        }
-    }
-
-    private fun cancelNoSpeechTimer() {
-        noSpeechTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-        noSpeechTimeoutRunnable = null
-    }
-
-    private fun scheduleSilentRestart(context: Context, delayMillis: Long) {
-        mainHandler.postDelayed({
-            if (_isListening.value) {
-                try {
-                    startListeningInternal(context)
-                } catch (e: Exception) {
-                    recreateRecognizerAndStart(context, 300L)
-                }
-            }
-        }, delayMillis)
-    }
-
-    private fun recreateRecognizerAndStart(context: Context, delayMillis: Long) {
-        mainHandler.postDelayed({
-            if (_isListening.value) {
-                destroyRecognizer()
-                try {
-                    val recognizer = SpeechRecognizer.createSpeechRecognizer(context.applicationContext)
-                    recognizer.setRecognitionListener(createRecognitionListener(context))
-                    speechRecognizer = recognizer
-                    startListeningInternal(context)
-                } catch (e: Exception) {
-                    _isListening.value = false
-                    _speechNote.value = "خطای سرویس تشخیص گفتار: ${e.message}"
-                    destroyRecognizer()
-                }
-            }
-        }, delayMillis)
+        voiceDictation.start(context)
     }
 
     fun stopSpeechRecognition() {
-        _isListening.value = false
-        _speechPartialText.value = ""
-        _speechNote.value = null
-        cancelNoSpeechTimer()
-        destroyRecognizer()
-    }
-
-    private fun destroyRecognizer() {
-        mainHandler.post {
-            try {
-                speechRecognizer?.cancel()
-                speechRecognizer?.destroy()
-            } catch (e: Exception) {
-                // ignore
-            } finally {
-                speechRecognizer = null
-            }
-        }
+        voiceDictation.stop()
     }
 
     fun setSpeechPermissionDenied(isPermanentlyDenied: Boolean) {
-        _isListening.value = false
-        _speechPartialText.value = ""
-        _isSpeechPermissionPermanentlyDenied.value = isPermanentlyDenied
-        _speechNote.value = if (isPermanentlyDenied) {
-            "دسترسی میکروفون رد شده است. لطفاً از بخش تنظیمات گوشی به برنامه دسترسی دهید."
-        } else {
-            "دسترسی میکروفون داده نشده است (کد 9)"
-        }
-        cancelNoSpeechTimer()
-        destroyRecognizer()
+        voiceDictation.onPermissionDenied(isPermanentlyDenied)
     }
 
     fun appendToFreeText(transcribedText: String) {

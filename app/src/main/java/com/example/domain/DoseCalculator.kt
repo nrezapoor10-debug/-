@@ -19,7 +19,7 @@ data class CalculationResult(
 
 object DoseCalculator {
 
-    const val PERSIAN_SAFETY_WARNING = "هشدار: دوز محاسبهشده بیشتر از سقف ایمن ثبتشده در فایل است — قبل از تجویز بررسی شود."
+    const val PERSIAN_SAFETY_WARNING = "هشدار: دوز محاسبه‌شده بیشتر از سقف ایمن ثبت‌شده در فایل است — قبل از تجویز بررسی شود."
     const val FAST_DRIP_RATE_ADVISORY = "این سرعت برای شمارش دستی خیلی سریع است — افزایش غلظت دارو یا استفاده از ست میکرو (۶۰ قطره/میلی‌لیتر) را در نظر بگیرید."
 
     /**

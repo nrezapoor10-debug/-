@@ -11,7 +11,7 @@ import com.example.data.model.ReferenceDocument
 
 @Database(
     entities = [Drug::class, ClinicalTimer::class, ClinicalReport::class, ReferenceDocument::class],
-    version = 10,
+    version = 11,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {

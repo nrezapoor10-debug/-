@@ -95,7 +95,7 @@ object PdfHelper {
                 y += 25f
                 canvas.drawText("- همواره دوز محاسبه‌شده با حداکثر دوز ایمن (Max Safe Dose) تطبیق داده شود.", 45f, y, bodyPaint)
                 y += 20f
-                canvas.drawText("- در صورت تجاوز از دوز سقف، هشدار قرمز سیستم فعال گردیده و تایید مجدد لازم است.", 45f, y, bodyPaint)
+                canvas.drawText("- در صورت تجاوز از دوز سقف، هشدار قرمز سیستم فعال گردیده و تأیید مجدد لازم است.", 45f, y, bodyPaint)
                 y += 20f
                 canvas.drawText("- سرعت تزریق قطره‌ای (gtt/min) باید متناسب با فاکتور ست سرم (۱۰، ۱۵، ۲۰ یا میکروست ۶۰) تنظیم شود.", 45f, y, bodyPaint)
 

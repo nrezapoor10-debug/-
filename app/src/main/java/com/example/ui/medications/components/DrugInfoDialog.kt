@@ -358,7 +358,7 @@ fun DrugInfoDialog(
                                     DrugDetailRow("منبع مرجع اطلاعات", drug.source)
                                 }
                                 if (drug.verifiedBy.isNotBlank()) {
-                                    DrugDetailRow("تاییدکننده بالینی", drug.verifiedBy)
+                                    DrugDetailRow("تأیید‌کننده بالینی", drug.verifiedBy)
                                 }
                                 if (drug.fileLastUpdated.isNotBlank()) {
                                     DrugDetailRow("آخرین به‌روزرسانی رفرنس", drug.fileLastUpdated)

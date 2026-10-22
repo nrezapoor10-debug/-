@@ -681,7 +681,7 @@ object DrugBatch32 {
       "drug_name": "لابتالول هیدروکلراید",
       "generic_name_en": "Labetalol hydrochloride",
       "trade_names": "Trandate, Normodyne (نمونه نام تجاری؛ وابسته به بازار)",
-      "pharm_class": "مسدودکننده آلفا-1 و بتاآدرنرژیک",
+      "pharm_class": "مسدودکننده آلفا-1 و بتا‌آدرنرژیک",
       "therapeutic_class": "ضد فشارخون",
       "pregnancy_category": "در بارداری، انتخاب و مسیر تجویز باید با توجه به وضعیت مادر/جنین و راهنمای تخصصی تعیین شود؛ حروف قدیمی بارداری معیار فعلی FDA نیستند.",
       "available_forms": "قرص خوراکی؛ فرآورده تزریقی IV نیز وجود دارد و رژیم آن با دوز خوراکی متفاوت است.",

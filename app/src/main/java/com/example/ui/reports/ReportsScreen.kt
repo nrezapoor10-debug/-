@@ -115,6 +115,9 @@ import com.example.data.model.ReportTemplateConfig
 import com.example.ui.reports.components.ImportTemplateDialog
 import com.example.ui.reports.components.NurseInfoDialog
 import com.example.ui.reports.components.MedLabTableView
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -154,6 +157,22 @@ fun ReportsScreen(
     var isBackupRestoreOpen by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
+    val focusRequester = remember { FocusRequester() }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val requestKeyboardFocus by viewModel.requestKeyboardFocus.collectAsStateWithLifecycle()
+
+    LaunchedEffect(requestKeyboardFocus) {
+        if (requestKeyboardFocus) {
+            try {
+                focusRequester.requestFocus()
+                keyboardController?.show()
+            } catch (e: Exception) {
+                // ignore
+            }
+            viewModel.consumeKeyboardFocus()
+        }
+    }
+
     val micPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
@@ -477,7 +496,8 @@ fun ReportsScreen(
                             onValueChange = viewModel::updateFreeText,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(140.dp),
+                                .height(140.dp)
+                                .focusRequester(focusRequester),
                             placeholder = {
                                 Text(
                                     text = "تمام جزئیات گزارش بیمار (علائم حیاتی، هوشیاری GCS، اقدامات و وقایع، تحویل شیفت) را بنویسید یا دکمه میکروفون را فشار دهید...",
@@ -488,7 +508,7 @@ fun ReportsScreen(
                             shape = RoundedCornerShape(10.dp)
                         )
 
-                        // 5. Small status line under the text box
+                        // Status line under the text box: "در حال شنیدن…" while active, with partial text in grey
                         if (isListening) {
                             Spacer(modifier = Modifier.height(6.dp))
                             Surface(
@@ -508,40 +528,22 @@ fun ReportsScreen(
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = speechNote ?: "در حال شنیدن… برای توقف دوباره بزنید",
+                                        text = "در حال شنیدن…",
                                         fontSize = 11.sp,
                                         color = MaterialTheme.colorScheme.error,
                                         fontWeight = FontWeight.Bold
                                     )
-                                }
-                            }
-                        }
-
-                        // Partial results shown in grey while speaking
-                        if (isListening && speechPartialText.isNotBlank()) {
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Surface(
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                                shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "در حال گفتار: ",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
-                                    )
-                                    Text(
-                                        text = speechPartialText,
-                                        fontSize = 11.sp,
-                                        color = Color.Gray,
-                                        fontWeight = FontWeight.Normal
-                                    )
+                                    if (speechPartialText.isNotBlank()) {
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = speechPartialText,
+                                            fontSize = 11.sp,
+                                            color = Color.Gray,
+                                            fontWeight = FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
                         }
