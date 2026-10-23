@@ -175,11 +175,21 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
     )
 
     val isListening: StateFlow<Boolean> = voiceDictation.isListening
+    val dictationState: StateFlow<DictationState> = voiceDictation.dictationState
+    val speechSessionNumber: StateFlow<Int> = voiceDictation.sessionNumber
+    val speechSoundLevelBars: StateFlow<Int> = voiceDictation.soundLevelBars
+    val isSpeechSilenceWarning: StateFlow<Boolean> = voiceDictation.isSilenceWarning
     val speechPartialText: StateFlow<String> = voiceDictation.partialText
     val speechNote: StateFlow<String?> = voiceDictation.statusMessage
+    val showSpeechFallbackButtons: StateFlow<Boolean> = voiceDictation.showFallbackButtons
+    val speechEventLogs: StateFlow<List<VoiceEventLog>> = voiceDictation.eventLogs
     val isSpeechPermissionPermanentlyDenied: StateFlow<Boolean> = voiceDictation.isPermissionPermanentlyDenied
     private val _isSpeechEnabled = MutableStateFlow(true)
     val isSpeechEnabled: StateFlow<Boolean> = _isSpeechEnabled.asStateFlow()
+
+    fun triggerKeyboardInputPrompt() {
+        _requestKeyboardFocus.value = true
+    }
 
     companion object {
 

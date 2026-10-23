@@ -1,58 +1,76 @@
 package com.example.ui.reports
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.media.AudioFormat
-import android.media.AudioRecord
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import android.util.Log
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import org.json.JSONObject
-import org.vosk.Model
-import org.vosk.Recognizer
-import org.vosk.android.RecognitionListener as VoskRecognitionListener
-import org.vosk.android.SpeechService
-import java.io.File
-import java.io.FileOutputStream
-import java.io.IOException
-import java.util.zip.ZipInputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
- * High-performance, offline Persian voice dictation engine powered by Vosk.
+ * Log entry for speech events.
+ */
+data class VoiceEventLog(
+    val time: String,
+    val eventName: String,
+    val errorCode: Int? = null,
+    val textLength: Int? = null,
+    val detail: String = ""
+)
+
+/**
+ * State of the speech recognizer session.
+ */
+enum class DictationState(val persianLabel: String) {
+    IDLE("متوقف شد"),
+    LISTENING("در حال شنیدن…"),
+    RECOGNIZING("در حال تشخیص…")
+}
+
+/**
+ * Self-contained Speech Recognition engine for clinical report dictation.
  *
- * Features:
- * - 100% offline Persian recognition (no internet, VPN, or external Google services required).
- * - Pre-warmed background model extraction from bundled assets.
- * - Continuous listening with partial speech feedback and automatic commit on sentence completion.
- * - Graceful fallback to Android's built-in system SpeechRecognizer if audio recording fails.
- * - Robust lifecycle and error handling.
+ * Runs exclusively on the Main thread.
+ * Supports:
+ * - Single SpeechRecognizer lifecycle with default & explicit Google fallbacks
+ * - Automatic session continuation (restart after 300ms on results or timeouts 6/7)
+ * - Single retry on busy (error 8) after recreating recognizer
+ * - 5-bar sound level meter updated <= 10 times/sec with 8-second silence detector
+ * - Fallback triggers (after 3 empty sessions or unrecoverable error)
+ * - Event logging of the last 30 events for user inspection and debugging
  */
 class VoiceDictation(
     private val onAppendText: (String) -> Unit,
     private val onRequestFocusAndKeyboard: () -> Unit
 ) {
-    companion object {
-        private const val TAG = "VoiceDictation"
-        private const val MODEL_ZIP_ASSET = "vosk-model-fa.zip"
-        private const val MODEL_DIR_NAME = "vosk-model-fa"
-        private const val SAMPLE_RATE = 16000.0f
-    }
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
 
+    // UI States
     private val _isListening = MutableStateFlow(false)
     val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
+
+    private val _dictationState = MutableStateFlow(DictationState.IDLE)
+    val dictationState: StateFlow<DictationState> = _dictationState.asStateFlow()
+
+    private val _sessionNumber = MutableStateFlow(0)
+    val sessionNumber: StateFlow<Int> = _sessionNumber.asStateFlow()
+
+    private val _soundLevelBars = MutableStateFlow(0)
+    val soundLevelBars: StateFlow<Int> = _soundLevelBars.asStateFlow()
+
+    private val _isSilenceWarning = MutableStateFlow(false)
+    val isSilenceWarning: StateFlow<Boolean> = _isSilenceWarning.asStateFlow()
 
     private val _partialText = MutableStateFlow("")
     val partialText: StateFlow<String> = _partialText.asStateFlow()
@@ -60,313 +78,299 @@ class VoiceDictation(
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
+    private val _showFallbackButtons = MutableStateFlow(false)
+    val showFallbackButtons: StateFlow<Boolean> = _showFallbackButtons.asStateFlow()
+
     private val _isPermissionPermanentlyDenied = MutableStateFlow(false)
     val isPermissionPermanentlyDenied: StateFlow<Boolean> = _isPermissionPermanentlyDenied.asStateFlow()
 
-    private val scope = CoroutineScope(Dispatchers.Main + Job())
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val _eventLogs = MutableStateFlow<List<VoiceEventLog>>(emptyList())
+    val eventLogs: StateFlow<List<VoiceEventLog>> = _eventLogs.asStateFlow()
 
-    @Volatile
-    private var voskModel: Model? = null
-    @Volatile
-    private var isModelLoading = false
-
-    private var voskSpeechService: SpeechService? = null
-    private var voskRecognizer: Recognizer? = null
-
-    // Fallback system recognizer
-    private var systemRecognizer: SpeechRecognizer? = null
-    private var isUsingSystemFallback = false
+    // Internal Recognizer state
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var isSessionActive = false
     private var hasRetriedError8 = false
+    private var hasRetriedWithGoogleService = false
 
-    /**
-     * Pre-warms the Vosk offline model in the background so it is ready immediately when needed.
-     */
-    fun prewarmModel(context: Context) {
-        if (voskModel != null || isModelLoading) return
-        val appContext = context.applicationContext
-        scope.launch(Dispatchers.IO) {
-            loadVoskModel(appContext)
-        }
-    }
-
-    private suspend fun loadVoskModel(appContext: Context): Model? {
-        if (voskModel != null) return voskModel
-        isModelLoading = true
-        return try {
-            val modelDir = File(appContext.filesDir, MODEL_DIR_NAME)
-            val isReady = extractModelZipIfNeeded(appContext, modelDir)
-            if (isReady && File(modelDir, "conf/model.conf").exists()) {
-                val loaded = Model(modelDir.absolutePath)
-                voskModel = loaded
-                Log.i(TAG, "Vosk Persian model loaded successfully from ${modelDir.absolutePath}")
-                loaded
-            } else {
-                Log.w(TAG, "Vosk model directory not ready after extraction")
-                null
-            }
-        } catch (e: Throwable) {
-            Log.e(TAG, "Failed to load Vosk model", e)
-            null
-        } finally {
-            isModelLoading = false
-        }
-    }
-
-    private fun extractModelZipIfNeeded(context: Context, targetDir: File): Boolean {
-        val confFile = File(targetDir, "conf/model.conf")
-        if (confFile.exists() && confFile.length() > 0) {
-            return true
-        }
-
-        targetDir.mkdirs()
-        return try {
-            context.assets.open(MODEL_ZIP_ASSET).use { inputStream ->
-                ZipInputStream(inputStream).use { zis ->
-                    var entry = zis.nextEntry
-                    while (entry != null) {
-                        val entryName = entry.name
-                        // Strip leading root directory name (e.g. "vosk-model-small-fa-0.5/")
-                        val relativePath = if (entryName.contains("/")) {
-                            entryName.substringAfter("/")
-                        } else {
-                            ""
-                        }
-                        if (relativePath.isNotEmpty()) {
-                            val outFile = File(targetDir, relativePath)
-                            if (entry.isDirectory) {
-                                outFile.mkdirs()
-                            } else {
-                                outFile.parentFile?.mkdirs()
-                                FileOutputStream(outFile).use { fos ->
-                                    zis.copyTo(fos)
-                                }
-                            }
-                        }
-                        zis.closeEntry()
-                        entry = zis.nextEntry
-                    }
+    // Rms and Silence Tracking
+    private var lastRmsUpdateTime = 0L
+    private var lastAudibleSoundTime = 0L
+    private val silenceCheckRunnable = object : Runnable {
+        override fun run() {
+            if (_isListening.value) {
+                val now = SystemClock.elapsedRealtime()
+                if (lastAudibleSoundTime > 0L && (now - lastAudibleSoundTime >= 8000L)) {
+                    _isSilenceWarning.value = true
                 }
+                mainHandler.postDelayed(this, 1000L)
             }
-            File(targetDir, "conf/model.conf").exists()
-        } catch (e: Exception) {
-            Log.e(TAG, "Error extracting $MODEL_ZIP_ASSET", e)
-            false
         }
+    }
+
+    // Empty sessions counter (resets when valid text received)
+    private var consecutiveEmptySessions = 0
+
+    private fun addLog(eventName: String, errorCode: Int? = null, textLength: Int? = null, detail: String = "") {
+        val entry = VoiceEventLog(
+            time = timeFormat.format(Date()),
+            eventName = eventName,
+            errorCode = errorCode,
+            textLength = textLength,
+            detail = detail
+        )
+        val updated = (listOf(entry) + _eventLogs.value).take(30)
+        _eventLogs.value = updated
     }
 
     fun toggle(context: Context) {
         if (_isListening.value) {
             stop()
+            addLog("کاربر متوقف کرد")
         } else {
             start(context)
         }
     }
 
     fun start(context: Context) {
-        val appContext = context.applicationContext
-        _isListening.value = true
-        _partialText.value = ""
-        _statusMessage.value = null
-        _isPermissionPermanentlyDenied.value = false
-        isUsingSystemFallback = false
-        hasRetriedError8 = false
-
-        scope.launch {
-            if (voskModel == null) {
-                _partialText.value = "آماده‌سازی مدل صوتی آفلاین..."
-                val model = withContext(Dispatchers.IO) {
-                    loadVoskModel(appContext)
-                }
-                if (!_isListening.value) return@launch
-
-                if (model != null) {
-                    _partialText.value = ""
-                    startVoskListening(model)
-                } else {
-                    // If offline model extraction failed, try system recognizer fallback
-                    Log.w(TAG, "Vosk model unavailable, falling back to System SpeechRecognizer")
-                    startSystemRecognizer(appContext)
-                }
-            } else {
-                startVoskListening(voskModel!!)
-            }
-        }
-    }
-
-    private fun startVoskListening(model: Model) {
-        try {
-            stopVoskServiceOnly()
-
-            val recognizer = Recognizer(model, SAMPLE_RATE).apply {
-                setWords(true)
-                setPartialWords(true)
-            }
-            voskRecognizer = recognizer
-
-            val service = SpeechService(recognizer, SAMPLE_RATE)
-            voskSpeechService = service
-
-            service.startListening(object : VoskRecognitionListener {
-                override fun onPartialResult(hypothesis: String?) {
-                    if (!_isListening.value || hypothesis == null) return
-                    parseAndEmitPartial(hypothesis)
-                }
-
-                override fun onResult(hypothesis: String?) {
-                    if (!_isListening.value || hypothesis == null) return
-                    parseAndAppendResult(hypothesis)
-                }
-
-                override fun onFinalResult(hypothesis: String?) {
-                    if (hypothesis != null) {
-                        parseAndAppendResult(hypothesis)
-                    }
-                    _partialText.value = ""
-                }
-
-                override fun onError(exception: Exception?) {
-                    Log.e(TAG, "Vosk Recognition error", exception)
-                    if (!_isListening.value) return
-                    handleUnrecoverableError("خطای ضبط صدا. در صورت تکرار از کیبورد استفاده فرمایید.")
-                }
-
-                override fun onTimeout() {
-                    // Continuous mode - no action needed on timeout
-                }
-            })
-            Log.i(TAG, "Vosk offline speech recognition started successfully")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to start Vosk SpeechService", e)
-            // Fallback to system recognizer if AudioRecord fails or microphone is occupied
-            startSystemRecognizer(null)
-        }
-    }
-
-    private fun parseAndEmitPartial(hypothesis: String) {
-        try {
-            val json = JSONObject(hypothesis)
-            val partial = json.optString("partial", "").trim()
-            if (partial.isNotEmpty()) {
-                _partialText.value = partial
-            }
-        } catch (_: Exception) {}
-    }
-
-    private fun parseAndAppendResult(hypothesis: String) {
-        try {
-            val json = JSONObject(hypothesis)
-            val text = json.optString("text", "").trim()
-            if (text.isNotEmpty()) {
-                mainHandler.post {
-                    onAppendText(text)
-                }
-            }
-            _partialText.value = ""
-        } catch (_: Exception) {}
-    }
-
-    // ==========================================
-    // System SpeechRecognizer Fallback
-    // ==========================================
-    private fun startSystemRecognizer(context: Context?) {
-        isUsingSystemFallback = true
-        val ctx = context ?: return
-
-        if (!SpeechRecognizer.isRecognitionAvailable(ctx)) {
-            handleUnrecoverableError("تشخیص گفتار در این دستگاه پشتیبانی نمی‌شود. از میکروفون کیبورد گوشی استفاده فرمایید.")
+        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            _isListening.value = false
+            _dictationState.value = DictationState.IDLE
+            _statusMessage.value = "سرویس تشخیص گفتار در این دستگاه در دسترس نیست."
+            _showFallbackButtons.value = true
+            addLog("عدم دسترسی به سرویس گفتار", errorCode = 0)
+            onRequestFocusAndKeyboard()
             return
         }
 
+        _isListening.value = true
+        _dictationState.value = DictationState.LISTENING
+        _statusMessage.value = null
+        _partialText.value = ""
+        _isSilenceWarning.value = false
+        _isPermissionPermanentlyDenied.value = false
+        hasRetriedError8 = false
+        hasRetriedWithGoogleService = false
+        consecutiveEmptySessions = 0
+        _sessionNumber.value = 1
+
+        lastAudibleSoundTime = SystemClock.elapsedRealtime()
+        mainHandler.removeCallbacks(silenceCheckRunnable)
+        mainHandler.postDelayed(silenceCheckRunnable, 1000L)
+
+        addLog("شروع ضبط (جلسه ۱)")
+        initAndStart(context, useExplicitGoogle = false)
+    }
+
+    private fun initAndStart(context: Context, useExplicitGoogle: Boolean) {
+        destroyRecognizer()
+
         try {
-            destroySystemRecognizer()
-            systemRecognizer = SpeechRecognizer.createSpeechRecognizer(ctx.applicationContext).apply {
-                setRecognitionListener(createSystemListener(ctx))
-                startListening(buildSystemIntent(ctx))
+            speechRecognizer = if (useExplicitGoogle) {
+                addLog("تلاش با سرویس صوتی گوگل")
+                SpeechRecognizer.createSpeechRecognizer(
+                    context,
+                    ComponentName(
+                        "com.google.android.googlequicksearchbox",
+                        "com.google.android.voicesearch.serviceapi.GoogleRecognitionService"
+                    )
+                )
+            } else {
+                SpeechRecognizer.createSpeechRecognizer(context)
             }
+
+            speechRecognizer?.setRecognitionListener(createListener(context))
+            startListeningInternal(context)
         } catch (e: Exception) {
-            Log.e(TAG, "System SpeechRecognizer start error", e)
-            handleUnrecoverableError("امکان شروع تشخیص گفتار سیستم وجود ندارد.")
+            addLog("خطا در ایجاد سرویس", detail = e.message ?: "")
+            handleFatalError(context, 0)
         }
     }
 
-    private fun buildSystemIntent(context: Context): Intent {
+    private fun buildIntent(context: Context): Intent {
         return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "fa-IR")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 4000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 4000L)
         }
     }
 
-    private fun createSystemListener(context: Context): RecognitionListener {
+    private fun startListeningInternal(context: Context) {
+        if (!_isListening.value || isSessionActive) return
+
+        val recognizer = speechRecognizer
+        if (recognizer == null) {
+            initAndStart(context, hasRetriedWithGoogleService)
+            return
+        }
+
+        try {
+            isSessionActive = true
+            _dictationState.value = DictationState.LISTENING
+            _soundLevelBars.value = 0
+            recognizer.startListening(buildIntent(context))
+            addLog("ارسال Intent گوش دادن (جلسه ${_sessionNumber.value})")
+        } catch (e: Exception) {
+            isSessionActive = false
+            addLog("خطا در استارت", detail = e.message ?: "")
+            handleFatalError(context, 0)
+        }
+    }
+
+    private fun createListener(context: Context): RecognitionListener {
         return object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {}
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onReadyForSpeech(params: Bundle?) {
+                if (!_isListening.value) return
+                _dictationState.value = DictationState.LISTENING
+                addLog("آماده دریافت صدا")
+            }
+
+            override fun onBeginningOfSpeech() {
+                if (!_isListening.value) return
+                _dictationState.value = DictationState.LISTENING
+                lastAudibleSoundTime = SystemClock.elapsedRealtime()
+                _isSilenceWarning.value = false
+                addLog("شروع صحبت بیمار/پرستار")
+            }
+
+            override fun onRmsChanged(rmsdB: Float) {
+                if (!_isListening.value) return
+                val now = SystemClock.elapsedRealtime()
+                // Update at most 10 times per second (100ms throttle)
+                if (now - lastRmsUpdateTime < 100L) return
+                lastRmsUpdateTime = now
+
+                // Map RMS to 0..5 bars
+                val bars = when {
+                    rmsdB < 1.0f -> 0
+                    rmsdB < 3.0f -> 1
+                    rmsdB < 5.0f -> 2
+                    rmsdB < 7.0f -> 3
+                    rmsdB < 9.0f -> 4
+                    else -> 5
+                }
+                _soundLevelBars.value = bars
+
+                if (bars > 0) {
+                    lastAudibleSoundTime = now
+                    _isSilenceWarning.value = false
+                }
+            }
+
             override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {}
+
+            override fun onEndOfSpeech() {
+                if (!_isListening.value) return
+                _dictationState.value = DictationState.RECOGNIZING
+                _soundLevelBars.value = 0
+                addLog("پایان صوت، در حال پردازش")
+            }
 
             override fun onPartialResults(partialResults: Bundle?) {
                 if (!_isListening.value) return
                 val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 if (!matches.isNullOrEmpty()) {
-                    _partialText.value = matches[0]
+                    val partial = matches[0].trim()
+                    _partialText.value = partial
+                    addLog("نتیجه میانی", textLength = partial.length, detail = partial.take(20))
                 }
             }
 
             override fun onResults(results: Bundle?) {
-                if (!_isListening.value) return
-                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                if (!matches.isNullOrEmpty()) {
-                    val text = matches[0].trim()
-                    if (text.isNotEmpty()) {
-                        onAppendText(text)
-                    }
-                }
+                isSessionActive = false
+                _soundLevelBars.value = 0
                 _partialText.value = ""
 
+                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                val recognized = matches?.firstOrNull()?.trim().orEmpty()
+
+                if (recognized.isNotEmpty()) {
+                    consecutiveEmptySessions = 0
+                    _showFallbackButtons.value = false
+                    addLog("نتیجه نهایی دریافت شد", textLength = recognized.length, detail = recognized.take(25))
+                    onAppendText(recognized)
+                } else {
+                    consecutiveEmptySessions++
+                    addLog("جلسه خالی (بدون متن)", detail = "جلسات متوالی خالی: $consecutiveEmptySessions")
+                    if (consecutiveEmptySessions >= 3) {
+                        _showFallbackButtons.value = true
+                    }
+                }
+
                 if (_isListening.value) {
+                    _dictationState.value = DictationState.LISTENING
+                    _sessionNumber.value = _sessionNumber.value + 1
                     mainHandler.postDelayed({
-                        if (_isListening.value) {
-                            try {
-                                systemRecognizer?.startListening(buildSystemIntent(context))
-                            } catch (_: Exception) {}
+                        if (_isListening.value && !isSessionActive) {
+                            startListeningInternal(context)
                         }
-                    }, 200L)
+                    }, 300L)
                 }
             }
 
             override fun onError(error: Int) {
-                if (!_isListening.value) return
+                isSessionActive = false
+                _soundLevelBars.value = 0
                 _partialText.value = ""
 
+                addLog("رخداد خطا", errorCode = error)
+
+                if (!_isListening.value) return
+
                 when (error) {
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
-                    SpeechRecognizer.ERROR_NO_MATCH -> {
-                        mainHandler.postDelayed({
-                            if (_isListening.value) {
-                                try {
-                                    systemRecognizer?.startListening(buildSystemIntent(context))
-                                } catch (_: Exception) {}
-                            }
-                        }, 200L)
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT, // 6
+                    SpeechRecognizer.ERROR_NO_MATCH -> {  // 7
+                        consecutiveEmptySessions++
+                        addLog("پایان به دلیل عدم تشخیص یا مهلت زمانی (کد $error)", errorCode = error, detail = "خالی: $consecutiveEmptySessions")
+                        if (consecutiveEmptySessions >= 3) {
+                            _showFallbackButtons.value = true
+                        }
+
+                        // Silent restart after 300ms
+                        if (_isListening.value) {
+                            _dictationState.value = DictationState.LISTENING
+                            _sessionNumber.value = _sessionNumber.value + 1
+                            mainHandler.postDelayed({
+                                if (_isListening.value && !isSessionActive) {
+                                    startListeningInternal(context)
+                                }
+                            }, 300L)
+                        }
                     }
-                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> { // 8
                         if (!hasRetriedError8) {
                             hasRetriedError8 = true
-                            destroySystemRecognizer()
+                            addLog("سرویس مشغول بود (کد 8)، ایجاد مجدد و تلاش بعد از ۵۰۰ میلی‌ثانیه")
+                            destroyRecognizer()
                             mainHandler.postDelayed({
                                 if (_isListening.value) {
-                                    startSystemRecognizer(context)
+                                    initAndStart(context, hasRetriedWithGoogleService)
                                 }
                             }, 500L)
                         } else {
-                            handleUnrecoverableError("سرویس تشخیص گفتار مشغول است (کد ۸). لطفاً از میکروفون کیبورد گوشی استفاده کنید.")
+                            handleFatalError(context, error)
                         }
                     }
+
+                    // 5 (Client), 12 (Language not supported), 13 (Language unavailable)
+                    5, 12, 13 -> {
+                        if (!hasRetriedWithGoogleService) {
+                            hasRetriedWithGoogleService = true
+                            addLog("سرویس پیش‌فرض با کد $error ناموفق بود؛ تلاش مجدد با سرویس صوتی گوگل")
+                            initAndStart(context, useExplicitGoogle = true)
+                        } else {
+                            handleFatalError(context, error)
+                        }
+                    }
+
                     else -> {
-                        handleUnrecoverableError("تشخیص گفتار داخل اپ در دسترس نیست (کد $error). از میکروفون کیبورد گوشی استفاده کنید.")
+                        // All other errors immediately stop listening and show appropriate Persian message
+                        handleFatalError(context, error)
                     }
                 }
             }
@@ -375,58 +379,71 @@ class VoiceDictation(
         }
     }
 
-    private fun handleUnrecoverableError(message: String) {
+    private fun handleFatalError(context: Context, errorCode: Int) {
         stop()
+        _showFallbackButtons.value = true
+
+        val message = when (errorCode) {
+            SpeechRecognizer.ERROR_NETWORK_TIMEOUT, // 1
+            SpeechRecognizer.ERROR_NETWORK,         // 2
+            SpeechRecognizer.ERROR_SERVER,          // 4
+            11 /* ERROR_SERVER_DISCONNECTED */ -> {
+                "اتصال سرویس تشخیص گفتار برقرار نشد (کد $errorCode)"
+            }
+            SpeechRecognizer.ERROR_AUDIO -> { // 3
+                "مشکل میکروفون (کد 3)"
+            }
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> { // 9
+                "دسترسی میکروفون داده نشده است (کد 9)"
+            }
+            12, 13 -> {
+                "زبان فارسی در سرویس گوشی در دسترس نیست (کد $errorCode)"
+            }
+            8 -> {
+                "سرویس تشخیص گفتار مشغول است (کد 8)"
+            }
+            else -> {
+                "اتصال سرویس تشخیص گفتار برقرار نشد (کد $errorCode)"
+            }
+        }
+
         _statusMessage.value = message
+        addLog("توقف به دلیل خطای غیرقابل جبران", errorCode = errorCode, detail = message)
         onRequestFocusAndKeyboard()
     }
 
     fun onPermissionDenied(permanently: Boolean) {
         stop()
         _isPermissionPermanentlyDenied.value = permanently
+        _showFallbackButtons.value = true
         _statusMessage.value = if (permanently) {
-            "دسترسی میکروفون رد شده است. لطفاً از بخش تنظیمات گوشی به برنامه دسترسی دهید."
+            "دسترسی میکروفون به صورت دائمی رد شده است. لطفاً از بخش تنظیمات گوشی به برنامه دسترسی دهید."
         } else {
-            "دسترسی میکروفون داده نشده است. تایپ دستی یا کیبورد گوشی همواره فعال است."
+            "دسترسی میکروفون داده نشده است."
         }
+        addLog("دسترسی میکروفون رد شد", detail = "دائمی: $permanently")
     }
 
     fun stop() {
         _isListening.value = false
+        _dictationState.value = DictationState.IDLE
+        _soundLevelBars.value = 0
         _partialText.value = ""
+        isSessionActive = false
         mainHandler.removeCallbacksAndMessages(null)
-        stopVoskServiceOnly()
-        destroySystemRecognizer()
+        destroyRecognizer()
     }
 
-    private fun stopVoskServiceOnly() {
+    private fun destroyRecognizer() {
         try {
-            voskSpeechService?.stop()
-            voskSpeechService?.shutdown()
+            speechRecognizer?.setRecognitionListener(null)
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
         } catch (e: Exception) {
-            Log.w(TAG, "Error stopping Vosk SpeechService", e)
+            // ignore cleanup errors
         } finally {
-            voskSpeechService = null
-        }
-
-        try {
-            voskRecognizer?.close()
-        } catch (e: Exception) {
-            Log.w(TAG, "Error closing Vosk Recognizer", e)
-        } finally {
-            voskRecognizer = null
-        }
-    }
-
-    private fun destroySystemRecognizer() {
-        mainHandler.post {
-            try {
-                systemRecognizer?.cancel()
-                systemRecognizer?.destroy()
-            } catch (_: Exception) {
-            } finally {
-                systemRecognizer = null
-            }
+            speechRecognizer = null
+            isSessionActive = false
         }
     }
 }
