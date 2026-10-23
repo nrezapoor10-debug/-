@@ -166,6 +166,7 @@ fun ReportsScreen(
     val speechEventLogs by viewModel.speechEventLogs.collectAsStateWithLifecycle()
     val isSpeechEnabled by viewModel.isSpeechEnabled.collectAsStateWithLifecycle()
     val isSpeechPermissionPermanentlyDenied by viewModel.isSpeechPermissionPermanentlyDenied.collectAsStateWithLifecycle()
+    val showTokenConfigDialog by viewModel.showTokenConfigDialog.collectAsStateWithLifecycle()
     var showEventLogsDialog by remember { mutableStateOf(false) }
     var keyboardMicPromptText by remember { mutableStateOf<String?>(null) }
 
@@ -481,39 +482,55 @@ fun ReportsScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
 
-                            Surface(
-                                shape = RoundedCornerShape(20.dp),
-                                color = if (isListening) MaterialTheme.colorScheme.errorContainer.copy(alpha = pulseAlpha)
-                                        else MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
-                                modifier = if (isListening) Modifier.scale(pulseScale) else Modifier
-                            ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
                                 IconButton(
-                                    onClick = {
-                                        val permissionCheck = ContextCompat.checkSelfPermission(
-                                            context,
-                                            Manifest.permission.RECORD_AUDIO
-                                        )
-                                        if (permissionCheck == PackageManager.PERMISSION_GRANTED) {
-                                            viewModel.toggleSpeechRecognition(context)
-                                        } else {
-                                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                        }
-                                    },
-                                    enabled = isSpeechEnabled,
-                                    modifier = Modifier.size(36.dp)
+                                    onClick = { viewModel.openTokenConfig() },
+                                    modifier = Modifier.size(34.dp)
                                 ) {
                                     Icon(
-                                        imageVector = if (isListening) Icons.Default.MicOff else Icons.Default.Mic,
-                                        contentDescription = if (isListening) "توقف ضبط گفتار" else "تبدیل گفتار به متن",
-                                        tint = if (!isSpeechEnabled) {
-                                            MaterialTheme.colorScheme.outline
-                                        } else if (isListening) {
-                                            MaterialTheme.colorScheme.error
-                                        } else {
-                                            MaterialTheme.colorScheme.primary
-                                        },
-                                        modifier = Modifier.size(20.dp)
+                                        imageVector = Icons.Default.Lock,
+                                        contentDescription = "تنظیمات توکن IoType",
+                                        tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.8f),
+                                        modifier = Modifier.size(18.dp)
                                     )
+                                }
+
+                                Spacer(modifier = Modifier.width(4.dp))
+
+                                Surface(
+                                    shape = RoundedCornerShape(20.dp),
+                                    color = if (isListening) MaterialTheme.colorScheme.errorContainer.copy(alpha = pulseAlpha)
+                                            else MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+                                    modifier = if (isListening) Modifier.scale(pulseScale) else Modifier
+                                ) {
+                                    IconButton(
+                                        onClick = {
+                                            val permissionCheck = ContextCompat.checkSelfPermission(
+                                                context,
+                                                Manifest.permission.RECORD_AUDIO
+                                            )
+                                            if (permissionCheck == PackageManager.PERMISSION_GRANTED) {
+                                                viewModel.toggleSpeechRecognition(context)
+                                            } else {
+                                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                            }
+                                        },
+                                        enabled = isSpeechEnabled,
+                                        modifier = Modifier.size(36.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isListening) Icons.Default.MicOff else Icons.Default.Mic,
+                                            contentDescription = if (isListening) "توقف ضبط گفتار" else "تبدیل گفتار به متن",
+                                            tint = if (!isSpeechEnabled) {
+                                                MaterialTheme.colorScheme.outline
+                                            } else if (isListening) {
+                                                MaterialTheme.colorScheme.error
+                                            } else {
+                                                MaterialTheme.colorScheme.primary
+                                            },
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -626,17 +643,34 @@ fun ReportsScreen(
                                     )
                                 }
 
-                                // Partial text in grey
+                                // Live Partial text (updates instantly as speaker talks, replaced upon new partial)
                                 if (speechPartialText.isNotBlank()) {
                                     Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = speechPartialText,
-                                        fontSize = 11.sp,
-                                        color = Color.Gray,
-                                        fontWeight = FontWeight.Normal,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                                        shape = RoundedCornerShape(4.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = "گفتار همزمان: ",
+                                                fontSize = 11.sp,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Text(
+                                                text = speechPartialText,
+                                                fontSize = 11.sp,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                fontWeight = FontWeight.Normal,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -979,6 +1013,99 @@ fun ReportsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showEventLogsDialog = false }) {
+                    Text("بستن", fontSize = 12.sp)
+                }
+            }
+        )
+    }
+
+    // IoType Realtime ASR Token Dialog
+    if (showTokenConfigDialog) {
+        val (savedToken, savedType) = remember(showTokenConfigDialog) { viewModel.getIoTypeToken(context) }
+        var tokenInput by remember(showTokenConfigDialog) { mutableStateOf(savedToken) }
+        var selectedType by remember(showTokenConfigDialog) { mutableStateOf(if (savedType.isNotBlank()) savedType else "flash_token") }
+
+        AlertDialog(
+            onDismissRequest = { viewModel.closeTokenConfig() },
+            title = {
+                Text(
+                    text = "تنظیمات تایپ صوتی زنده IoType",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(
+                        text = "تبدیل زنده گفتار به متن همزمان از طریق سوکت امن IoType انجام می‌شود. لطفاً توکن خود را از داشبورد iotype.com دریافت و در کادر زیر وارد کنید.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        lineHeight = 18.sp
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Text(
+                        text = "نوع توکن:",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    Spacer(modifier = Modifier.height(4.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = selectedType == "flash_token",
+                            onClick = { selectedType = "flash_token" },
+                            label = { Text("Flash Token (امن‌تر)", fontSize = 11.sp) }
+                        )
+                        FilterChip(
+                            selected = selectedType == "access_token",
+                            onClick = { selectedType = "access_token" },
+                            label = { Text("Access Token", fontSize = 11.sp) }
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    OutlinedTextField(
+                        value = tokenInput,
+                        onValueChange = { tokenInput = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("توکن IoType", fontSize = 12.sp) },
+                        placeholder = { Text("مثال: فلش توکن یا 1|xxxx...", fontSize = 11.sp) },
+                        shape = RoundedCornerShape(8.dp),
+                        singleLine = false,
+                        maxLines = 3
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Text(
+                        text = "سرور: wss://iotype.com/socket/realtime\nمدل فعال: io-fa (فارسی)",
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.saveIoTypeToken(context, tokenInput, selectedType)
+                    }
+                ) {
+                    Text("ذخیره توکن", fontSize = 12.sp)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.closeTokenConfig() }) {
                     Text("بستن", fontSize = 12.sp)
                 }
             }

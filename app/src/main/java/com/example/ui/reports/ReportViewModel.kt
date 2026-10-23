@@ -183,9 +183,27 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
     val speechNote: StateFlow<String?> = voiceDictation.statusMessage
     val showSpeechFallbackButtons: StateFlow<Boolean> = voiceDictation.showFallbackButtons
     val speechEventLogs: StateFlow<List<VoiceEventLog>> = voiceDictation.eventLogs
-    val isSpeechPermissionPermanentlyDenied: StateFlow<Boolean> = voiceDictation.isPermissionPermanentlyDenied
+    val isPermissionPermanentlyDenied: StateFlow<Boolean> = voiceDictation.isPermissionPermanentlyDenied
+    val isSpeechPermissionPermanentlyDenied: StateFlow<Boolean> = isPermissionPermanentlyDenied
+    val showTokenConfigDialog: StateFlow<Boolean> = voiceDictation.showTokenConfigDialog
     private val _isSpeechEnabled = MutableStateFlow(true)
     val isSpeechEnabled: StateFlow<Boolean> = _isSpeechEnabled.asStateFlow()
+
+    fun openTokenConfig() {
+        voiceDictation.openTokenConfig()
+    }
+
+    fun closeTokenConfig() {
+        voiceDictation.closeTokenConfig()
+    }
+
+    fun saveIoTypeToken(context: Context, token: String, tokenType: String) {
+        voiceDictation.saveToken(context, token, tokenType)
+    }
+
+    fun getIoTypeToken(context: Context): Pair<String, String> {
+        return voiceDictation.getToken(context)
+    }
 
     fun triggerKeyboardInputPrompt() {
         _requestKeyboardFocus.value = true
