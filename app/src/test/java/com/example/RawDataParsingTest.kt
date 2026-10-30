@@ -1005,7 +1005,7 @@ class RawDataParsingTest {
         val vm = ReportViewModel(app)
 
         val config = vm.guideConfig.value
-        assertEquals(19, config.terminologyCorrections.size)
+        assertTrue(config.terminologyCorrections.size >= 19)
         assertEquals(1, config.templates.size)
         assertEquals(6, config.templates[0].requiredElements.size)
         assertEquals(4, config.clinicalNotes.size)

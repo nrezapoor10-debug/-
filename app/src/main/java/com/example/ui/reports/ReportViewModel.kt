@@ -54,14 +54,9 @@ data class MedLabRow(
 
 class ReportViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val reportRepository: ReportRepository
+    private val reportRepository = ReportRepository(AppDatabase.getDatabase(application).reportDao())
     private val drugDao = AppDatabase.getDatabase(application).drugDao()
     private val prefs = application.getSharedPreferences("report_guide_pref", Context.MODE_PRIVATE)
-
-    init {
-        val reportDao = AppDatabase.getDatabase(application).reportDao()
-        reportRepository = ReportRepository(reportDao)
-    }
 
     val savedReports: StateFlow<List<ClinicalReport>> = reportRepository.allReports
         .stateIn(
@@ -161,7 +156,7 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
     private val _reportToDelete = MutableStateFlow<ClinicalReport?>(null)
     val reportToDelete: StateFlow<ClinicalReport?> = _reportToDelete.asStateFlow()
 
-    // Isolated Voice Dictation Engine
+    // On-device Offline Vosk Voice Dictation Engine
     private val _requestKeyboardFocus = MutableStateFlow(false)
     val requestKeyboardFocus: StateFlow<Boolean> = _requestKeyboardFocus.asStateFlow()
 
@@ -170,47 +165,59 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private val voiceDictation = VoiceDictation(
-        onAppendText = { text -> appendToFreeText(text) },
-        onRequestFocusAndKeyboard = { _requestKeyboardFocus.value = true }
+        onAppendText = { text -> appendToFreeText(text) }
     )
 
     val isListening: StateFlow<Boolean> = voiceDictation.isListening
-    val dictationState: StateFlow<DictationState> = voiceDictation.dictationState
-    val speechSessionNumber: StateFlow<Int> = voiceDictation.sessionNumber
-    val speechSoundLevelBars: StateFlow<Int> = voiceDictation.soundLevelBars
-    val isSpeechSilenceWarning: StateFlow<Boolean> = voiceDictation.isSilenceWarning
+    val modelState: StateFlow<ModelState> = voiceDictation.modelState
+    val speechStatusText: StateFlow<String> = voiceDictation.statusText
     val speechPartialText: StateFlow<String> = voiceDictation.partialText
-    val speechNote: StateFlow<String?> = voiceDictation.statusMessage
-    val showSpeechFallbackButtons: StateFlow<Boolean> = voiceDictation.showFallbackButtons
-    val speechEventLogs: StateFlow<List<VoiceEventLog>> = voiceDictation.eventLogs
-    val isPermissionPermanentlyDenied: StateFlow<Boolean> = voiceDictation.isPermissionPermanentlyDenied
-    val isSpeechPermissionPermanentlyDenied: StateFlow<Boolean> = isPermissionPermanentlyDenied
-    val showTokenConfigDialog: StateFlow<Boolean> = voiceDictation.showTokenConfigDialog
-    private val _isSpeechEnabled = MutableStateFlow(true)
-    val isSpeechEnabled: StateFlow<Boolean> = _isSpeechEnabled.asStateFlow()
-
-    fun openTokenConfig() {
-        voiceDictation.openTokenConfig()
+    val isSpeechPermissionPermanentlyDenied: StateFlow<Boolean> = voiceDictation.isPermissionPermanentlyDenied
+ 
+    init {
+        loadGuideConfig()
     }
 
-    fun closeTokenConfig() {
-        voiceDictation.closeTokenConfig()
+    fun initSpeechModel(context: Context) {
+        voiceDictation.initModel(context)
     }
 
-    fun saveIoTypeToken(context: Context, token: String, tokenType: String) {
-        voiceDictation.saveToken(context, token, tokenType)
+    fun toggleSpeechRecognition(context: Context) {
+        voiceDictation.toggle(context)
     }
 
-    fun getIoTypeToken(context: Context): Pair<String, String> {
-        return voiceDictation.getToken(context)
+    fun startSpeechRecognition(context: Context) {
+        voiceDictation.startListening(context)
+    }
+
+    fun stopSpeechRecognition() {
+        voiceDictation.stopListening()
+    }
+
+    fun releaseSpeech() {
+        voiceDictation.release()
+    }
+
+    fun setSpeechPermissionDenied(isPermanentlyDenied: Boolean) {
+        voiceDictation.onPermissionDenied(isPermanentlyDenied)
     }
 
     fun triggerKeyboardInputPrompt() {
         _requestKeyboardFocus.value = true
     }
 
-    companion object {
+    fun appendToFreeText(transcribedText: String) {
+        val clean = transcribedText.trim()
+        if (clean.isBlank()) return
+        val current = _freeText.value.trim()
+        _freeText.value = if (current.isEmpty()) {
+            clean
+        } else {
+            "$current $clean"
+        }
+    }
 
+    companion object {
         fun normalizePersianText(input: String): String {
             if (input.isEmpty()) return ""
             return input
@@ -241,40 +248,9 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    init {
-        loadGuideConfig()
-    }
-
-    fun toggleSpeechRecognition(context: Context) {
-        voiceDictation.toggle(context)
-    }
-
-    fun startSpeechRecognition(context: Context) {
-        voiceDictation.start(context)
-    }
-
-    fun stopSpeechRecognition() {
-        voiceDictation.stop()
-    }
-
-    fun setSpeechPermissionDenied(isPermanentlyDenied: Boolean) {
-        voiceDictation.onPermissionDenied(isPermanentlyDenied)
-    }
-
-    fun appendToFreeText(transcribedText: String) {
-        val clean = transcribedText.trim()
-        if (clean.isBlank()) return
-        val current = _freeText.value.trim()
-        _freeText.value = if (current.isEmpty()) {
-            clean
-        } else {
-            "$current $clean"
-        }
-    }
-
     override fun onCleared() {
         super.onCleared()
-        stopSpeechRecognition()
+        releaseSpeech()
     }
 
     fun loadGuideConfig() {

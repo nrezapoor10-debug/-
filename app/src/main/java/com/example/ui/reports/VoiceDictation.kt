@@ -1,251 +1,245 @@
 package com.example.ui.reports
 
 import android.content.Context
-import android.os.Handler
-import android.os.Looper
+import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import org.json.JSONObject
+import org.vosk.Model
+import org.vosk.Recognizer
+import org.vosk.android.RecognitionListener
+import org.vosk.android.SpeechService
+import org.vosk.android.StorageService
+import java.io.IOException
 
-/**
- * Log entry for speech events.
- */
-data class VoiceEventLog(
-    val time: String,
-    val eventName: String,
-    val errorCode: Int? = null,
-    val textLength: Int? = null,
-    val detail: String = ""
-)
-
-/**
- * State of the speech recognizer session.
- */
-enum class DictationState(val persianLabel: String) {
-    IDLE("متوقف شد"),
-    CONNECTING("در حال اتصال به سرور زنده…"),
-    AUTHORIZED("احراز هویت شد"),
-    LISTENING("در حال شنیدن زنده…"),
-    RECOGNIZING("در حال تشخیص…")
+enum class ModelState {
+    NOT_INITIALIZED,
+    UNPACKING,
+    READY,
+    ERROR
 }
 
 /**
- * Self-contained Realtime Speech Recognition engine using IoType WebSocket API.
+ * On-device, fully offline speech recognition engine using Vosk (com.alphacephei:vosk-android).
  *
- * Implements:
- * - Real-time streaming to wss://iotype.com/socket/realtime with model io-fa
- * - Live partial text updates as the speaker talks without waiting for speech completion
- * - Finalized text committing cleanly to report with automatic space separation
- * - 20ms continuous audio framing (PCM 16-bit, little-endian, mono)
- * - Dynamic sample_rate negotiation from server reply
- * - Secure Flash Token and Access Token support with SharedPreferences persistence
- * - Sound-level metering (0..5 bars) and silence detector
- * - Fallback options (Google dialog / Keyboard mic) on errors
- * - 30-event diagnostic log for transparency and debugging
+ * - Unpacks the pre-bundled Persian model from assets on first use into internal storage.
+ * - Streams audio continuously at 16000 Hz using Vosk SpeechService.
+ * - Shows onPartialResult in grey under the report box.
+ * - Appends each recognized phrase from onResult to the report box with a space without stopping.
+ * - Never stops on silence and does not use any timeout.
+ * - Handles RECORD_AUDIO runtime permission and permanently denied states.
+ * - Releases the speech service and model when screen is left.
  */
 class VoiceDictation(
-    private val onAppendText: (String) -> Unit,
-    private val onRequestFocusAndKeyboard: () -> Unit
+    private val onAppendText: (String) -> Unit
 ) {
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    companion object {
+        private const val TAG = "VoiceDictation"
+        const val ASSET_MODEL_NAME = "model-fa-small"
+        const val STORAGE_MODEL_NAME = "model"
+        const val SAMPLE_RATE = 16000.0f
+    }
 
-    // UI States
+    private var model: Model? = null
+    private var speechService: SpeechService? = null
+
     private val _isListening = MutableStateFlow(false)
     val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
 
-    private val _dictationState = MutableStateFlow(DictationState.IDLE)
-    val dictationState: StateFlow<DictationState> = _dictationState.asStateFlow()
+    private val _modelState = MutableStateFlow(ModelState.NOT_INITIALIZED)
+    val modelState: StateFlow<ModelState> = _modelState.asStateFlow()
 
-    private val _sessionNumber = MutableStateFlow(0)
-    val sessionNumber: StateFlow<Int> = _sessionNumber.asStateFlow()
-
-    private val _soundLevelBars = MutableStateFlow(0)
-    val soundLevelBars: StateFlow<Int> = _soundLevelBars.asStateFlow()
-
-    private val _isSilenceWarning = MutableStateFlow(false)
-    val isSilenceWarning: StateFlow<Boolean> = _isSilenceWarning.asStateFlow()
+    private val _statusText = MutableStateFlow("در حال آماده‌سازی مدل صدا…")
+    val statusText: StateFlow<String> = _statusText.asStateFlow()
 
     private val _partialText = MutableStateFlow("")
     val partialText: StateFlow<String> = _partialText.asStateFlow()
 
-    private val _statusMessage = MutableStateFlow<String?>(null)
-    val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
-
-    private val _showFallbackButtons = MutableStateFlow(false)
-    val showFallbackButtons: StateFlow<Boolean> = _showFallbackButtons.asStateFlow()
-
     private val _isPermissionPermanentlyDenied = MutableStateFlow(false)
     val isPermissionPermanentlyDenied: StateFlow<Boolean> = _isPermissionPermanentlyDenied.asStateFlow()
 
-    private val _eventLogs = MutableStateFlow<List<VoiceEventLog>>(emptyList())
-    val eventLogs: StateFlow<List<VoiceEventLog>> = _eventLogs.asStateFlow()
+    private var isUnpackingInProgress = false
 
-    private val _showTokenConfigDialog = MutableStateFlow(false)
-    val showTokenConfigDialog: StateFlow<Boolean> = _showTokenConfigDialog.asStateFlow()
-
-    private var ioTypeService: IoTypeRealtimeService? = null
-
-    init {
-        ioTypeService = IoTypeRealtimeService(object : IoTypeListener {
-            override fun onConnecting() {
-                _dictationState.value = DictationState.CONNECTING
-                _statusMessage.value = "در حال اتصال به سرویس تایپ صوتی زنده IoType…"
-                addLog("اتصال به سرور زنده IoType")
+    /**
+     * Prepares the offline Vosk Persian model.
+     * Shows "در حال آماده‌سازی مدل صدا…" while unpacking (first run only) and "مدل صدا آماده است" when done.
+     * Never fails silently: shows exact Persian error with the reason.
+     */
+    fun initModel(context: Context) {
+        if (model != null) {
+            _modelState.value = ModelState.READY
+            if (!_isListening.value) {
+                _statusText.value = "مدل صدا آماده است"
             }
-
-            override fun onAuthorized(sampleRate: Int, model: String) {
-                _dictationState.value = DictationState.LISTENING
-                _statusMessage.value = "متصل شد — با نرخ ${sampleRate}Hz در حال تبدیل همزمان گفتار…"
-                addLog("احراز هویت موفقیت‌آمیز", detail = "مدل: $model | نرخ: ${sampleRate}Hz")
-            }
-
-            override fun onPartial(partialText: String) {
-                if (!_isListening.value) return
-                val trimmed = partialText.trim()
-                _partialText.value = trimmed
-                if (trimmed.isNotEmpty()) {
-                    _statusMessage.value = "در حال صحبت…"
-                    addLog("متن موقت (partial)", textLength = trimmed.length, detail = trimmed.take(20))
-                }
-            }
-
-            override fun onFinal(finalText: String) {
-                val clean = finalText.trim()
-                _partialText.value = ""
-                if (clean.isNotEmpty()) {
-                    addLog("بخش نهایی دریافت شد (text)", textLength = clean.length, detail = clean.take(30))
-                    onAppendText(clean)
-                    _statusMessage.value = "ثبت شد: $clean"
-                }
-            }
-
-            override fun onSoundLevel(bars: Int, rmsDb: Float) {
-                if (_isListening.value) {
-                    _soundLevelBars.value = bars
-                }
-            }
-
-            override fun onSilenceWarning(isSilent: Boolean) {
-                if (_isListening.value) {
-                    _isSilenceWarning.value = isSilent
-                }
-            }
-
-            override fun onError(errorMessage: String, isAuthError: Boolean) {
-                addLog("خطا در ارتباط صوتی", detail = errorMessage)
-                _statusMessage.value = errorMessage
-                _soundLevelBars.value = 0
-                _partialText.value = ""
-                _showFallbackButtons.value = true
-
-                if (isAuthError) {
-                    _showTokenConfigDialog.value = true
-                }
-                stop()
-            }
-
-            override fun onClosed() {
-                addLog("پایان نشست صوتی")
-                _soundLevelBars.value = 0
-                _dictationState.value = DictationState.IDLE
-            }
-        })
-    }
-
-    private fun addLog(eventName: String, errorCode: Int? = null, textLength: Int? = null, detail: String = "") {
-        val entry = VoiceEventLog(
-            time = timeFormat.format(Date()),
-            eventName = eventName,
-            errorCode = errorCode,
-            textLength = textLength,
-            detail = detail
-        )
-        val updated = (listOf(entry) + _eventLogs.value).take(30)
-        _eventLogs.value = updated
-    }
-
-    fun openTokenConfig() {
-        _showTokenConfigDialog.value = true
-    }
-
-    fun closeTokenConfig() {
-        _showTokenConfigDialog.value = false
-    }
-
-    fun saveToken(context: Context, token: String, tokenType: String) {
-        val prefs = context.getSharedPreferences("iotype_prefs", Context.MODE_PRIVATE)
-        prefs.edit()
-            .putString("token", token.trim())
-            .putString("token_type", tokenType.trim())
-            .apply()
-        _showTokenConfigDialog.value = false
-        _statusMessage.value = "توکن IoType ذخیره شد."
-        addLog("ذخیره توکن IoType", detail = "نوع: $tokenType")
-    }
-
-    fun getToken(context: Context): Pair<String, String> {
-        val prefs = context.getSharedPreferences("iotype_prefs", Context.MODE_PRIVATE)
-        val token = prefs.getString("token", "").orEmpty()
-        val type = prefs.getString("token_type", "flash_token") ?: "flash_token"
-        return Pair(token, type)
-    }
-
-    fun toggle(context: Context) {
-        if (_isListening.value) {
-            stop()
-            addLog("کاربر متوقف کرد")
-        } else {
-            start(context)
-        }
-    }
-
-    fun start(context: Context) {
-        val (token, tokenType) = getToken(context)
-
-        // If no token is configured, prompt user to set token
-        if (token.isBlank()) {
-            _showTokenConfigDialog.value = true
-            _statusMessage.value = "برای استفاده از تایپ صوتی زنده IoType، لطفاً توکن خود را وارد کنید."
-            _showFallbackButtons.value = true
-            addLog("درخواست توکن IoType")
             return
         }
 
-        _isListening.value = true
-        _dictationState.value = DictationState.CONNECTING
-        _statusMessage.value = "در حال اتصال به سرور زنده IoType…"
+        if (isUnpackingInProgress) return
+        isUnpackingInProgress = true
+
+        _modelState.value = ModelState.UNPACKING
+        _statusText.value = "در حال آماده‌سازی مدل صدا…"
+
+        try {
+            StorageService.unpack(
+                context.applicationContext,
+                ASSET_MODEL_NAME,
+                STORAGE_MODEL_NAME,
+                { loadedModel ->
+                    isUnpackingInProgress = false
+                    this.model = loadedModel
+                    _modelState.value = ModelState.READY
+                    _statusText.value = "مدل صدا آماده است"
+                    Log.i(TAG, "Vosk offline Persian model loaded successfully")
+                },
+                { exception ->
+                    isUnpackingInProgress = false
+                    _modelState.value = ModelState.ERROR
+                    val reason = exception.localizedMessage ?: exception.message ?: "خطا در دسترسی به فایل‌های مدل صدا در حافظه"
+                    _statusText.value = "خطا در آماده‌سازی مدل صدا: $reason"
+                    Log.e(TAG, "Vosk model unpacking failed: $reason", exception)
+                }
+            )
+        } catch (e: Exception) {
+            isUnpackingInProgress = false
+            _modelState.value = ModelState.ERROR
+            val reason = e.localizedMessage ?: e.message ?: "خطای ناشناخته در استخراج مدل"
+            _statusText.value = "خطا در آماده‌سازی مدل صدا: $reason"
+            Log.e(TAG, "Vosk unpack error: $reason", e)
+        }
+    }
+
+    /**
+     * Tap-to-toggle: starts Vosk's SpeechService (16000 Hz) or stops it if already active.
+     */
+    fun toggle(context: Context) {
+        if (_isListening.value) {
+            stopListening()
+        } else {
+            startListening(context)
+        }
+    }
+
+    fun startListening(context: Context) {
+        if (_modelState.value != ModelState.READY || model == null) {
+            if (_modelState.value == ModelState.UNPACKING || isUnpackingInProgress) {
+                _statusText.value = "در حال آماده‌سازی مدل صدا… لطفاً کمی صبر کنید"
+            } else {
+                initModel(context)
+            }
+            return
+        }
+
+        if (_isListening.value) return
+
+        try {
+            val loadedModel = model ?: return
+            val recognizer = Recognizer(loadedModel, SAMPLE_RATE)
+            val service = SpeechService(recognizer, SAMPLE_RATE)
+            this.speechService = service
+
+            _isListening.value = true
+            _statusText.value = "در حال شنیدن…"
+            _partialText.value = ""
+            _isPermissionPermanentlyDenied.value = false
+
+            // Continuous recognition until explicit user stop, screen exit, or backgrounding
+            service.startListening(object : RecognitionListener {
+                override fun onPartialResult(hypothesis: String?) {
+                    if (!_isListening.value) return
+                    val partial = extractText(hypothesis, "partial")
+                    _partialText.value = partial
+                }
+
+                override fun onResult(hypothesis: String?) {
+                    // onResult is only the end of one phrase: never stop on it;
+                    // append the phrase text (the "text" field of the JSON) to the report box with a space.
+                    val text = extractText(hypothesis, "text")
+                    if (text.isNotBlank()) {
+                        onAppendText(text)
+                    }
+                    _partialText.value = ""
+                }
+
+                override fun onFinalResult(hypothesis: String?) {
+                    val text = extractText(hypothesis, "text")
+                    if (text.isNotBlank()) {
+                        onAppendText(text)
+                    }
+                    _partialText.value = ""
+                }
+
+                override fun onError(exception: Exception?) {
+                    val reason = exception?.localizedMessage ?: exception?.message ?: "خطای ناشناخته"
+                    _statusText.value = "خطا در ضبط صدا: $reason"
+                    _partialText.value = ""
+                    stopListening(updateStatus = false)
+                }
+
+                override fun onTimeout() {
+                    // Never stop on silence and do not use any timeout
+                }
+            })
+        } catch (e: IOException) {
+            Log.e(TAG, "AudioRecord or Vosk Recognizer init failure", e)
+            _statusText.value = "خطا در باز کردن میکروفون: ${e.localizedMessage ?: e.message ?: "میکروفون مشغول یا در دسترس نیست"}"
+            stopListening(updateStatus = false)
+        } catch (e: Exception) {
+            Log.e(TAG, "Unexpected error in Vosk startListening", e)
+            _statusText.value = "خطای غیرمنتظره: ${e.localizedMessage ?: e.message}"
+            stopListening(updateStatus = false)
+        }
+    }
+
+    private fun extractText(jsonStr: String?, key: String): String {
+        if (jsonStr.isNullOrBlank()) return ""
+        return try {
+            val json = JSONObject(jsonStr)
+            json.optString(key, "").trim()
+        } catch (e: Exception) {
+            ""
+        }
+    }
+
+    fun stopListening(updateStatus: Boolean = true) {
+        _isListening.value = false
         _partialText.value = ""
-        _isSilenceWarning.value = false
-        _isPermissionPermanentlyDenied.value = false
-        _soundLevelBars.value = 0
-        _sessionNumber.value = _sessionNumber.value + 1
-
-        addLog("شروع ضبط زنده IoType (جلسه ${_sessionNumber.value})")
-
-        ioTypeService?.start(token = token, tokenType = tokenType, model = IoTypeRealtimeService.MODEL_PERSIAN)
+        try {
+            speechService?.stop()
+            speechService?.shutdown()
+        } catch (e: Exception) {
+            Log.e(TAG, "Error stopping SpeechService", e)
+        } finally {
+            speechService = null
+        }
+        if (updateStatus) {
+            _statusText.value = if (_modelState.value == ModelState.READY) "مدل صدا آماده است" else _statusText.value
+        }
     }
 
     fun onPermissionDenied(permanently: Boolean) {
-        stop()
+        stopListening(updateStatus = false)
         _isPermissionPermanentlyDenied.value = permanently
-        _showFallbackButtons.value = true
-        _statusMessage.value = if (permanently) {
-            "دسترسی میکروفون به صورت دائمی رد شده است. لطفاً از بخش تنظیمات گوشی به برنامه دسترسی دهید."
+        _statusText.value = if (permanently) {
+            "دسترسی به میکروفون به صورت دائمی رد شده است. لطفاً از طریق تنظیمات برنامه دسترسی میکروفون را فعال کنید."
         } else {
-            "دسترسی میکروفون داده نشده است."
+            "برای ثبت صوتی گزارش به دسترسی میکروفون نیاز است."
         }
-        addLog("دسترسی میکروفون رد شد", detail = "دائمی: $permanently")
     }
 
-    fun stop() {
-        _isListening.value = false
-        _dictationState.value = DictationState.IDLE
-        _soundLevelBars.value = 0
-        _partialText.value = ""
-        ioTypeService?.stop()
+    /**
+     * Release the service and model when the screen is left.
+     */
+    fun release() {
+        stopListening(updateStatus = false)
+        try {
+            model?.close()
+        } catch (e: Exception) {
+            Log.e(TAG, "Error closing Vosk Model", e)
+        } finally {
+            model = null
+            _modelState.value = ModelState.NOT_INITIALIZED
+        }
     }
 }

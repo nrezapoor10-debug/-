@@ -1,12 +1,10 @@
 package com.example.ui.reports
 
 import android.Manifest
-import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.provider.Settings
-import android.speech.RecognizerIntent
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -156,31 +154,12 @@ fun ReportsScreen(
     val reportToDelete by viewModel.reportToDelete.collectAsStateWithLifecycle()
 
     val isListening by viewModel.isListening.collectAsStateWithLifecycle()
-    val dictationState by viewModel.dictationState.collectAsStateWithLifecycle()
-    val speechSessionNumber by viewModel.speechSessionNumber.collectAsStateWithLifecycle()
-    val speechSoundLevelBars by viewModel.speechSoundLevelBars.collectAsStateWithLifecycle()
-    val isSpeechSilenceWarning by viewModel.isSpeechSilenceWarning.collectAsStateWithLifecycle()
+    val modelState by viewModel.modelState.collectAsStateWithLifecycle()
+    val speechStatusText by viewModel.speechStatusText.collectAsStateWithLifecycle()
     val speechPartialText by viewModel.speechPartialText.collectAsStateWithLifecycle()
-    val speechNote by viewModel.speechNote.collectAsStateWithLifecycle()
-    val showSpeechFallbackButtons by viewModel.showSpeechFallbackButtons.collectAsStateWithLifecycle()
-    val speechEventLogs by viewModel.speechEventLogs.collectAsStateWithLifecycle()
-    val isSpeechEnabled by viewModel.isSpeechEnabled.collectAsStateWithLifecycle()
     val isSpeechPermissionPermanentlyDenied by viewModel.isSpeechPermissionPermanentlyDenied.collectAsStateWithLifecycle()
-    val showTokenConfigDialog by viewModel.showTokenConfigDialog.collectAsStateWithLifecycle()
-    var showEventLogsDialog by remember { mutableStateOf(false) }
     var keyboardMicPromptText by remember { mutableStateOf<String?>(null) }
 
-    val googleVoiceLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-            val spoken = matches?.firstOrNull()?.trim()
-            if (!spoken.isNullOrEmpty()) {
-                viewModel.appendToFreeText(spoken)
-            }
-        }
-    }
     val allDrugs by viewModel.allDrugs.collectAsStateWithLifecycle()
     var isBackupRestoreOpen by remember { mutableStateOf(false) }
 
@@ -199,6 +178,11 @@ fun ReportsScreen(
             }
             viewModel.consumeKeyboardFocus()
         }
+    }
+
+    // Initialize offline Vosk model on screen entry
+    LaunchedEffect(Unit) {
+        viewModel.initSpeechModel(context)
     }
 
     val micPermissionLauncher = rememberLauncherForActivityResult(
@@ -222,10 +206,10 @@ fun ReportsScreen(
         }
     }
 
-    // Stop recognition when leaving the screen
+    // Release speech recognition service and model when leaving the screen
     DisposableEffect(Unit) {
         onDispose {
-            viewModel.stopSpeechRecognition()
+            viewModel.releaseSpeech()
         }
     }
 
@@ -456,7 +440,7 @@ fun ReportsScreen(
                 }
             }
 
-            // 3. شرح گزارش (متن آزاد + تشخیص گفتار)
+            // 3. شرح گزارش (متن آزاد + تشخیص گفتار آفلاین Vosk)
             item {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -482,55 +466,36 @@ fun ReportsScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
 
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = if (isListening) MaterialTheme.colorScheme.errorContainer.copy(alpha = pulseAlpha)
+                                        else MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+                                modifier = if (isListening) Modifier.scale(pulseScale) else Modifier
+                            ) {
                                 IconButton(
-                                    onClick = { viewModel.openTokenConfig() },
-                                    modifier = Modifier.size(34.dp)
+                                    onClick = {
+                                        val permissionCheck = ContextCompat.checkSelfPermission(
+                                            context,
+                                            Manifest.permission.RECORD_AUDIO
+                                        )
+                                        if (permissionCheck == PackageManager.PERMISSION_GRANTED) {
+                                            viewModel.toggleSpeechRecognition(context)
+                                        } else {
+                                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        }
+                                    },
+                                    modifier = Modifier.size(36.dp)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Lock,
-                                        contentDescription = "تنظیمات توکن IoType",
-                                        tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.8f),
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-
-                                Spacer(modifier = Modifier.width(4.dp))
-
-                                Surface(
-                                    shape = RoundedCornerShape(20.dp),
-                                    color = if (isListening) MaterialTheme.colorScheme.errorContainer.copy(alpha = pulseAlpha)
-                                            else MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
-                                    modifier = if (isListening) Modifier.scale(pulseScale) else Modifier
-                                ) {
-                                    IconButton(
-                                        onClick = {
-                                            val permissionCheck = ContextCompat.checkSelfPermission(
-                                                context,
-                                                Manifest.permission.RECORD_AUDIO
-                                            )
-                                            if (permissionCheck == PackageManager.PERMISSION_GRANTED) {
-                                                viewModel.toggleSpeechRecognition(context)
-                                            } else {
-                                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                            }
+                                        imageVector = if (isListening) Icons.Default.MicOff else Icons.Default.Mic,
+                                        contentDescription = if (isListening) "توقف ضبط گفتار" else "تبدیل گفتار به متن آفلاین",
+                                        tint = if (isListening) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.primary
                                         },
-                                        enabled = isSpeechEnabled,
-                                        modifier = Modifier.size(36.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = if (isListening) Icons.Default.MicOff else Icons.Default.Mic,
-                                            contentDescription = if (isListening) "توقف ضبط گفتار" else "تبدیل گفتار به متن",
-                                            tint = if (!isSpeechEnabled) {
-                                                MaterialTheme.colorScheme.outline
-                                            } else if (isListening) {
-                                                MaterialTheme.colorScheme.error
-                                            } else {
-                                                MaterialTheme.colorScheme.primary
-                                            },
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    }
+                                        modifier = Modifier.size(20.dp)
+                                    )
                                 }
                             }
                         }
@@ -552,225 +517,122 @@ fun ReportsScreen(
                             shape = RoundedCornerShape(10.dp)
                         )
 
-                        // Status line under the text box at all times (long-press opens event logs dialog)
+                        // Status line under the text box at all times
                         Spacer(modifier = Modifier.height(6.dp))
                         Surface(
-                            color = if (isListening) {
-                                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.25f)
-                            } else {
-                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                            color = when {
+                                isListening -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.25f)
+                                modelState == ModelState.ERROR || isSpeechPermissionPermanentlyDenied ->
+                                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.25f)
+                                else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
                             },
                             shape = RoundedCornerShape(8.dp),
                             border = BorderStroke(
                                 0.5.dp,
-                                if (isListening) MaterialTheme.colorScheme.error.copy(alpha = 0.5f)
-                                else MaterialTheme.colorScheme.outlineVariant
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .pointerInput(Unit) {
-                                    detectTapGestures(
-                                        onLongPress = {
-                                            showEventLogsDialog = true
-                                        }
-                                    )
+                                when {
+                                    isListening || modelState == ModelState.ERROR || isSpeechPermissionPermanentlyDenied ->
+                                        MaterialTheme.colorScheme.error.copy(alpha = 0.5f)
+                                    else -> MaterialTheme.colorScheme.outlineVariant
                                 }
+                            ),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.weight(1f, fill = false)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(8.dp)
-                                                .background(
-                                                    if (isListening) MaterialTheme.colorScheme.error else Color.Gray,
-                                                    RoundedCornerShape(4.dp)
-                                                )
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        val sessionLabel = if (speechSessionNumber > 0 && isListening) " (جلسه $speechSessionNumber)" else ""
-                                        Text(
-                                            text = dictationState.persianLabel + sessionLabel,
-                                            fontSize = 11.sp,
-                                            color = if (isListening) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-
-                                    // 5-bar sound-level meter driven by onRmsChanged (throttled <= 10/s)
-                                    Row(
-                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                        verticalAlignment = Alignment.Bottom,
-                                        modifier = Modifier.height(16.dp)
-                                    ) {
-                                        (1..5).forEach { barIndex ->
-                                            val isActive = isListening && speechSoundLevelBars >= barIndex
-                                            val barHeight = (4 + barIndex * 2.4).dp
-                                            Box(
-                                                modifier = Modifier
-                                                    .width(3.5.dp)
-                                                    .height(barHeight)
-                                                    .background(
-                                                        color = if (isActive) {
-                                                            MaterialTheme.colorScheme.error
-                                                        } else {
-                                                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-                                                        },
-                                                        shape = RoundedCornerShape(1.dp)
-                                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .background(
+                                                color = when {
+                                                    isListening -> MaterialTheme.colorScheme.error
+                                                    modelState == ModelState.READY -> MaterialTheme.colorScheme.primary
+                                                    modelState == ModelState.ERROR -> MaterialTheme.colorScheme.error
+                                                    else -> Color.Gray
+                                                },
+                                                shape = RoundedCornerShape(4.dp)
                                             )
-                                        }
-                                    }
-                                }
-
-                                // If silence persists for 8 seconds
-                                if (isListening && isSpeechSilenceWarning) {
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = "میکروفون صدایی نمی‌شنود — مجوز و میکروفون گوشی را بررسی کنید",
-                                        fontSize = 10.sp,
-                                        color = MaterialTheme.colorScheme.error,
-                                        fontWeight = FontWeight.Medium
                                     )
-                                }
-
-                                // Live Partial text (updates instantly as speaker talks, replaced upon new partial)
-                                if (speechPartialText.isNotBlank()) {
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Surface(
-                                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
-                                        shape = RoundedCornerShape(4.dp),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                text = "گفتار همزمان: ",
-                                                fontSize = 11.sp,
-                                                color = MaterialTheme.colorScheme.primary,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                            Text(
-                                                text = speechPartialText,
-                                                fontSize = 11.sp,
-                                                color = MaterialTheme.colorScheme.onSurface,
-                                                fontWeight = FontWeight.Normal,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Error message / Permission message under text box
-                        if (!isListening && !speechNote.isNullOrBlank()) {
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Surface(
-                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.25f),
-                                shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                                    Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = speechNote!!,
+                                        text = speechStatusText,
                                         fontSize = 11.sp,
-                                        color = MaterialTheme.colorScheme.error,
+                                        color = if (isListening || modelState == ModelState.ERROR) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                                         fontWeight = FontWeight.SemiBold
                                     )
-                                    if (isSpeechPermissionPermanentlyDenied) {
-                                        Spacer(modifier = Modifier.height(6.dp))
-                                        Button(
-                                            onClick = {
-                                                val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                                    data = Uri.fromParts("package", context.packageName, null)
-                                                }
-                                                context.startActivity(intent)
-                                            },
-                                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
-                                            shape = RoundedCornerShape(6.dp),
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-                                        ) {
-                                            Text("باز کردن تنظیمات برنامه", fontSize = 11.sp)
-                                        }
-                                    }
+                                }
+
+                                // Live onPartialResult in grey under the box
+                                if (speechPartialText.isNotBlank()) {
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = speechPartialText,
+                                        fontSize = 11.sp,
+                                        color = Color.Gray,
+                                        fontWeight = FontWeight.Normal,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
                         }
 
-                        // Fallback buttons: after 3 consecutive empty sessions or unrecoverable error
-                        if (showSpeechFallbackButtons) {
+                        // If permanently denied, show explanation and button to open settings
+                        if (isSpeechPermissionPermanentlyDenied) {
                             Spacer(modifier = Modifier.height(6.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            Button(
+                                onClick = {
+                                    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                        data = Uri.fromParts("package", context.packageName, null)
+                                    }
+                                    context.startActivity(intent)
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                                shape = RoundedCornerShape(6.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                             ) {
-                                // ویس با پنجره‌ی گوگل
-                                OutlinedButton(
-                                    onClick = {
-                                        try {
-                                            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                                                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                                                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "fa-IR")
-                                                putExtra(RecognizerIntent.EXTRA_PROMPT, "صحبت کنید")
-                                            }
-                                            googleVoiceLauncher.launch(intent)
-                                        } catch (e: ActivityNotFoundException) {
-                                            keyboardMicPromptText = "برنامه‌ای برای نمایش پنجره صوتی گوگل یافت نشد."
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(8.dp),
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
-                                ) {
-                                    Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("ویس با پنجره‌ی گوگل", fontSize = 11.sp, maxLines = 1)
-                                }
-
-                                // میکروفون کیبورد
-                                OutlinedButton(
-                                    onClick = {
-                                        keyboardMicPromptText = "روی میکروفون کیبورد بزنید"
-                                        try {
-                                            focusRequester.requestFocus()
-                                            keyboardController?.show()
-                                        } catch (e: Exception) {
-                                            // ignore
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(8.dp),
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
-                                ) {
-                                    Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("میکروفون کیبورد", fontSize = 11.sp, maxLines = 1)
-                                }
+                                Text("باز کردن تنظیمات برنامه", fontSize = 11.sp)
                             }
                         }
 
-                        if (!keyboardMicPromptText.isNullOrBlank()) {
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = keyboardMicPromptText!!,
-                                fontSize = 11.sp,
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.Medium
-                            )
+                        // Small emergency fallback button: "میکروفون کیبورد"
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Start,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    keyboardMicPromptText = "روی میکروفون کیبورد بزنید"
+                                    try {
+                                        focusRequester.requestFocus()
+                                        keyboardController?.show()
+                                    } catch (e: Exception) {
+                                        // ignore
+                                    }
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("میکروفون کیبورد", fontSize = 10.sp)
+                            }
+
+                            if (!keyboardMicPromptText.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = keyboardMicPromptText!!,
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
                         }
                     }
                 }
@@ -930,187 +792,6 @@ fun ReportsScreen(
         }
     }
 
-    // Voice Event Logs Dialog (Triggered by long-press on speech status line)
-    if (showEventLogsDialog) {
-        val clipboardManager = LocalClipboardManager.current
-        AlertDialog(
-            onDismissRequest = { showEventLogsDialog = false },
-            title = {
-                Text(
-                    text = "گزارش رویدادهای صوتی (۳۰ رویداد اخیر)",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 350.dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    if (speechEventLogs.isEmpty()) {
-                        Text(
-                            text = "هیچ رویدادی ثبت نشده است.",
-                            fontSize = 12.sp,
-                            color = Color.Gray
-                        )
-                    } else {
-                        speechEventLogs.forEachIndexed { index, log ->
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 4.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(
-                                        text = "${index + 1}. ${log.eventName}",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
-                                    Text(
-                                        text = log.time,
-                                        fontSize = 10.sp,
-                                        color = Color.Gray
-                                    )
-                                }
-                                val details = buildList {
-                                    if (log.errorCode != null) add("کد خطا: ${log.errorCode}")
-                                    if (log.textLength != null) add("طول متن: ${log.textLength}")
-                                    if (log.detail.isNotBlank()) add(log.detail)
-                                }.joinToString(" | ")
-                                if (details.isNotBlank()) {
-                                    Text(
-                                        text = details,
-                                        fontSize = 10.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                HorizontalDivider(modifier = Modifier.padding(top = 4.dp), thickness = 0.5.dp)
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val fullLog = speechEventLogs.joinToString("\n") { log ->
-                            val codeStr = if (log.errorCode != null) " [کد: ${log.errorCode}]" else ""
-                            val lenStr = if (log.textLength != null) " [طول: ${log.textLength}]" else ""
-                            val detailStr = if (log.detail.isNotBlank()) " (${log.detail})" else ""
-                            "${log.time} - ${log.eventName}$codeStr$lenStr$detailStr"
-                        }
-                        clipboardManager.setText(AnnotatedString(fullLog))
-                        showEventLogsDialog = false
-                    }
-                ) {
-                    Text("کپی", fontSize = 12.sp)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showEventLogsDialog = false }) {
-                    Text("بستن", fontSize = 12.sp)
-                }
-            }
-        )
-    }
-
-    // IoType Realtime ASR Token Dialog
-    if (showTokenConfigDialog) {
-        val (savedToken, savedType) = remember(showTokenConfigDialog) { viewModel.getIoTypeToken(context) }
-        var tokenInput by remember(showTokenConfigDialog) { mutableStateOf(savedToken) }
-        var selectedType by remember(showTokenConfigDialog) { mutableStateOf(if (savedType.isNotBlank()) savedType else "flash_token") }
-
-        AlertDialog(
-            onDismissRequest = { viewModel.closeTokenConfig() },
-            title = {
-                Text(
-                    text = "تنظیمات تایپ صوتی زنده IoType",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    Text(
-                        text = "تبدیل زنده گفتار به متن همزمان از طریق سوکت امن IoType انجام می‌شود. لطفاً توکن خود را از داشبورد iotype.com دریافت و در کادر زیر وارد کنید.",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        lineHeight = 18.sp
-                    )
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    Text(
-                        text = "نوع توکن:",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        FilterChip(
-                            selected = selectedType == "flash_token",
-                            onClick = { selectedType = "flash_token" },
-                            label = { Text("Flash Token (امن‌تر)", fontSize = 11.sp) }
-                        )
-                        FilterChip(
-                            selected = selectedType == "access_token",
-                            onClick = { selectedType = "access_token" },
-                            label = { Text("Access Token", fontSize = 11.sp) }
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    OutlinedTextField(
-                        value = tokenInput,
-                        onValueChange = { tokenInput = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        label = { Text("توکن IoType", fontSize = 12.sp) },
-                        placeholder = { Text("مثال: فلش توکن یا 1|xxxx...", fontSize = 11.sp) },
-                        shape = RoundedCornerShape(8.dp),
-                        singleLine = false,
-                        maxLines = 3
-                    )
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    Text(
-                        text = "سرور: wss://iotype.com/socket/realtime\nمدل فعال: io-fa (فارسی)",
-                        fontSize = 10.sp,
-                        color = MaterialTheme.colorScheme.outline
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        viewModel.saveIoTypeToken(context, tokenInput, selectedType)
-                    }
-                ) {
-                    Text("ذخیره توکن", fontSize = 12.sp)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { viewModel.closeTokenConfig() }) {
-                    Text("بستن", fontSize = 12.sp)
-                }
-            }
-        )
-    }
 
     // JSON Import Dialog
     if (isImportDialogOpen) {
