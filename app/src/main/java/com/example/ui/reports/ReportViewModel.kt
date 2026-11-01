@@ -250,7 +250,7 @@ class ReportViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
-        releaseSpeech()
+        voiceDictation.closeModel()
     }
 
     fun loadGuideConfig() {

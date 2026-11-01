@@ -159,6 +159,7 @@ fun ReportsScreen(
     val speechPartialText by viewModel.speechPartialText.collectAsStateWithLifecycle()
     val isSpeechPermissionPermanentlyDenied by viewModel.isSpeechPermissionPermanentlyDenied.collectAsStateWithLifecycle()
     var keyboardMicPromptText by remember { mutableStateOf<String?>(null) }
+    var showMicRationaleDialog by remember { mutableStateOf(false) }
 
     val allDrugs by viewModel.allDrugs.collectAsStateWithLifecycle()
     var isBackupRestoreOpen by remember { mutableStateOf(false) }
@@ -481,7 +482,20 @@ fun ReportsScreen(
                                         if (permissionCheck == PackageManager.PERMISSION_GRANTED) {
                                             viewModel.toggleSpeechRecognition(context)
                                         } else {
-                                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                            var activity: Activity? = null
+                                            var ctx = context
+                                            while (ctx is ContextWrapper) {
+                                                if (ctx is Activity) {
+                                                    activity = ctx
+                                                    break
+                                                }
+                                                ctx = ctx.baseContext
+                                            }
+                                            if (activity != null && ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.RECORD_AUDIO)) {
+                                                showMicRationaleDialog = true
+                                            } else {
+                                                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                            }
                                         }
                                     },
                                     modifier = Modifier.size(36.dp)
@@ -792,6 +806,41 @@ fun ReportsScreen(
         }
     }
 
+
+    // Persian Mic Permission Rationale Dialog
+    if (showMicRationaleDialog) {
+        AlertDialog(
+            onDismissRequest = { showMicRationaleDialog = false },
+            title = {
+                Text(
+                    text = "اجازه دسترسی به میکروفون",
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.titleMedium
+                )
+            },
+            text = {
+                Text(
+                    text = "برای تبدیل خودکار و کاملاً آفلاین گفتار به متن، برنامه نیازمند دسترسی به ضبط صدا است. هیچ صدایی به اینترنت ارسال نمی‌شود و کلیه فرآیندها روی گوشی شما انجام خواهد شد.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showMicRationaleDialog = false
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                ) {
+                    Text("اعطای دسترسی")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMicRationaleDialog = false }) {
+                    Text("انصراف")
+                }
+            }
+        )
+    }
 
     // JSON Import Dialog
     if (isImportDialogOpen) {
