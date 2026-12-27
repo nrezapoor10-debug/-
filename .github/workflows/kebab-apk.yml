@@ -31,3 +31,24 @@ jobs:
           name: Kebab-Sikh-Kon
           path: Kebab-Sikh-Kon.apk
           if-no-files-found: error
+  download:
+    needs: game
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: kebab-apk-v1
+      - uses: actions/download-artifact@v4
+        with:
+          name: Kebab-Sikh-Kon
+          path: Kebab-Sikh-Kon/download
+      - name: Save verified APK on the game branch
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f Kebab-Sikh-Kon/download/Kebab-Sikh-Kon.apk
+          git commit -m "Add verified Kebab Android test build [skip ci]"
+          git push origin HEAD:refs/heads/kebab-apk-v1
