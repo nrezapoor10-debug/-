@@ -30,7 +30,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.weight
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.runtime.key
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -242,13 +249,13 @@ private fun KebabMasterApp() {
         elapsedCook = 0
         finalElapsed = 0
         finalAccuracy = 100
-        gameStartedAt = System.currentTimeMillis()
+        gameStartedAt = android.os.SystemClock.elapsedRealtime()
         stage = GameStage.CUT
     }
 
     fun finishGame() {
         if (stage == GameStage.RESULT) return
-        finalElapsed = ((System.currentTimeMillis() - gameStartedAt) / 1000L)
+        finalElapsed = ((android.os.SystemClock.elapsedRealtime() - gameStartedAt) / 1000L)
             .toInt().coerceAtLeast(1)
         val safeAttempts = attempts.coerceAtLeast(1)
         finalAccuracy = ((1f - errors.toFloat() / safeAttempts).coerceIn(0f, 1f) * 100f).toInt()
@@ -264,95 +271,51 @@ private fun KebabMasterApp() {
         stage = GameStage.RESULT
     }
 
-    val cutAt: (Float, Float) -> Unit = { x, y ->
-        val hit = flyingFoods.firstOrNull {
-            abs(it.x - x) < 0.085f && abs(it.y - y) < 0.14f
+    val owner = context as ComponentActivity
+    var active by remember { mutableStateOf(true) }
+    DisposableEffect(owner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if(event == androidx.lifecycle.Lifecycle.Event.ON_PAUSE) active=false
+            if(event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) active=true
         }
-        if (hit != null) {
-            flyingFoods.remove(hit)
-            attempts += 1
-            if (hit.ingredientId in recipe.prepIngredients && hit.ingredientId !in collected) {
-                collected = collected + hit.ingredientId
-            } else {
-                errors += 1
-            }
+        owner.lifecycle.addObserver(observer)
+        onDispose { owner.lifecycle.removeObserver(observer) }
+    }
+    val paused = helpOpen || !active
+    var pauseStart by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(paused) {
+        if(paused) pauseStart = android.os.SystemClock.elapsedRealtime()
+        else if(pauseStart>0L) {
+            gameStartedAt += android.os.SystemClock.elapsedRealtime()-pauseStart
+            pauseStart=0
         }
     }
-    val latestCutAt by rememberUpdatedState(cutAt)
-
-    LaunchedEffect(stage, selectedRecipe) {
-        if (stage == GameStage.CUT) {
-            var ticks = 0
-            while (stage == GameStage.CUT && ticks < 560) {
-                delay(50)
-                ticks += 1
-
-                val moved = flyingFoods.mapNotNull { item ->
-                    val newX = item.x + item.speed * 0.05f
-                    if (newX > 1.12f) null else item.copy(x = newX)
-                }
-                flyingFoods.clear()
-                flyingFoods.addAll(moved)
-
-                if (ticks % 15 == 0) {
-                    val missing = recipe.prepIngredients.filterNot { it in collected }
-                    val wrongChoices = distractors.filterNot { it in recipe.prepIngredients }
-                    val nextId = if (missing.isNotEmpty() && Random.nextFloat() < 0.62f) {
-                        missing.random()
-                    } else {
-                        wrongChoices.random()
-                    }
-                    flyingFoods.add(
-                        FlyingFood(
-                            token = nextToken++,
-                            ingredientId = nextId,
-                            x = 0.02f,
-                            y = Random.nextFloat().coerceIn(0.22f, 0.78f),
-                            speed = Random.nextFloat().coerceIn(0.48f, 0.72f)
-                        )
-                    )
-                }
-
-                if (collected.containsAll(recipe.prepIngredients)) {
-                    stage = GameStage.SKEWER
-                    break
-                }
-            }
-
-            if (stage == GameStage.CUT) {
-                val missing = recipe.prepIngredients.filterNot { it in collected }
-                errors += missing.size
-                attempts += missing.size
-                stage = GameStage.SKEWER
-            }
+    androidx.activity.compose.BackHandler(stage!=GameStage.HOME && !helpOpen) { stage=GameStage.HOME }
+    var fan by remember { mutableFloatStateOf(0f) }
+    DisposableEffect(stage, micGranted, paused) {
+        if(stage==GameStage.GRILL && micGranted && !paused) micMeter.start(coroutineScope) { micLevel=it }
+        onDispose { micMeter.stop(); micLevel=0f }
+    }
+    LaunchedEffect(stage, paused) {
+        if(stage!=GameStage.GRILL) { fan=0f; return@LaunchedEffect }
+        if(paused) return@LaunchedEffect
+        var ticks=elapsedCook*10
+        var burst=0f
+        var previous=0f
+        while(cookProgress<1f && stage==GameStage.GRILL) {
+            delay(100)
+            ticks++
+            elapsedCook=ticks / 10
+            val power=((micLevel-.07f)/.78f).coerceIn(0f,1f)
+            if(power>.32f && previous<.18f) burst=minOf(.65f,burst+.32f)
+            previous=power
+            burst*=.93f
+            fan*=.83f
+            cookProgress=minOf(1f,cookProgress+(.32f+maxOf(fan,power)*2.15f+burst)*.1f/recipe.cookSeconds)
         }
+        if(stage==GameStage.GRILL) finishGame()
     }
 
-    DisposableEffect(stage, micGranted) {
-        if (stage == GameStage.GRILL && micGranted) {
-            micMeter.start(coroutineScope) { level ->
-                micLevel = level
-            }
-        } else {
-            micMeter.stop()
-        }
-        onDispose { micMeter.stop() }
-    }
-
-    LaunchedEffect(stage, micGranted, selectedRecipe) {
-        if (stage == GameStage.GRILL && micGranted) {
-            var ticks = 0
-            while (stage == GameStage.GRILL && cookProgress < 1f && ticks < 600) {
-                delay(100)
-                ticks += 1
-                elapsedCook = ticks / 10
-                val strength = ((micLevel - 0.055f) / 0.72f).coerceIn(0f, 1f)
-                val rate = (0.1f / recipe.cookSeconds) * (0.35f + strength * 2.1f)
-                cookProgress = (cookProgress + rate).coerceAtMost(1f)
-            }
-            if (stage == GameStage.GRILL) finishGame()
-        }
-    }
 
     Box(
         modifier = Modifier
@@ -366,7 +329,8 @@ private fun KebabMasterApp() {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
+                .safeDrawingPadding()
+                .then(if(stage==GameStage.CUT || stage==GameStage.SKEWER) Modifier else Modifier.verticalScroll(rememberScrollState()))
                 .padding(horizontal = 18.dp, vertical = 18.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -383,228 +347,28 @@ private fun KebabMasterApp() {
                     )
                 }
 
-                GameStage.CUT -> {
-                    GameTopBar(
-                        title = "مرحله ۱ از ۳ | آماده‌سازی",
-                        subtitle = "مواد درست را با حرکت چاقو ببر",
-                        onHelp = { helpOpen = true }
-                    )
-                    ProgressSteps(active = 1)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("سفارش: ${recipe.name}", color = ink, fontWeight = FontWeight.Bold)
-                        Text("${collected.size} از ${recipe.prepIngredients.size}", color = green, fontWeight = FontWeight.Bold)
+                GameStage.CUT, GameStage.SKEWER -> key(stage) {
+                    val cut = stage==GameStage.CUT
+                    val done = if(cut) collected.toList() else skewered.toList()
+                    val targets = if(cut) recipe.prepIngredients else recipe.skewerSequence
+                    GameTopBar(recipe.name, if(cut) "روی مواد لازم انگشت بکش. در هر پرتاب یکی را ببر."
+                        else "سیخ را با انگشت زیر مادهٔ بعدی ببر و تا رسیدنش صبر کن.") { helpOpen=true }
+                    ProgressSteps(if(cut) 1 else 2)
+                    val next = if(cut) (targets-collected).joinToString("  ") { foodById.getValue(it).emoji }
+                        else targets.getOrNull(done.size)?.let { "بعدی   "+foodById.getValue(it).title+" "+foodById.getValue(it).emoji }.orEmpty()
+                    Text(next, color=ink,fontSize=21.sp,fontWeight=FontWeight.Bold)
+                    Arena(recipe,cut,paused,done,Modifier.weight(1f)) { id ->
+                        attempts++
+                        if(cut && id!=null && id in targets && id !in collected) {
+                            collected=collected+id
+                            if(collected.size==targets.size) stage=GameStage.SKEWER
+                        } else if(!cut && id!=null && id==targets.getOrNull(skewered.size)) {
+                            skewered.add(id)
+                            if(skewered.size==targets.size) stage=GameStage.GRILL
+                        } else errors++
                     }
-                    IngredientChecklist(recipe.prepIngredients, collected)
-                    BoxWithConstraints(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(350.dp)
-                            .clip(RoundedCornerShape(28.dp))
-                            .background(
-                                Brush.linearGradient(
-                                    listOf(Color(0xFFFFD49A), Color(0xFFFFF0D6), Color(0xFFEBC08B))
-                                )
-                            )
-                            .border(2.dp, Color(0xFFE5A45B), RoundedCornerShape(28.dp))
-                            .pointerInput(stage) {
-                                detectDragGestures(
-                                    onDragStart = { point ->
-                                        latestCutAt(
-                                            1f - point.x / size.width.toFloat(),
-                                            point.y / size.height.toFloat()
-                                        )
-                                    },
-                                    onDrag = { change, _ ->
-                                        change.consume()
-                                        latestCutAt(
-                                            1f - change.position.x / size.width.toFloat(),
-                                            change.position.y / size.height.toFloat()
-                                        )
-                                    }
-                                )
-                            }
-                    ) {
-                        val bob by rememberInfiniteTransition(label = "chef-bob").animateFloat(
-                            initialValue = -5f,
-                            targetValue = 5f,
-                            animationSpec = infiniteRepeatable(
-                                animation = tween(700, easing = FastOutSlowInEasing),
-                                repeatMode = RepeatMode.Reverse
-                            ),
-                            label = "chef-bob-value"
-                        )
-                        Text(
-                            "👨‍🍳",
-                            modifier = Modifier
-                                .align(Alignment.CenterStart)
-                                .offset(y = bob.dp)
-                                .padding(start = 8.dp),
-                            fontSize = 56.sp
-                        )
-                        Text(
-                            "پرتاب مواد ←",
-                            modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp),
-                            color = ink,
-                            fontWeight = FontWeight.Bold
-                        )
-                        flyingFoods.forEach { item ->
-                            val food = foodById[item.ingredientId] ?: foods.first()
-                            Box(
-                                modifier = Modifier
-                                    .offset(
-                                        x = maxWidth * item.x - 26.dp,
-                                        y = maxHeight * item.y - 26.dp
-                                    )
-                                    .size(54.dp)
-                                    .shadow(5.dp, CircleShape)
-                                    .background(Color.White.copy(alpha = 0.96f), CircleShape)
-                                    .border(2.dp, Color(0xFFFFB45F), CircleShape),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(food.emoji, fontSize = 31.sp)
-                            }
-                        }
-                        Text(
-                            "🔪",
-                            modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp),
-                            fontSize = 34.sp
-                        )
-                    }
-                    Text(
-                        "انگشتت را روی صفحه بکش؛ فقط مواد لازم سفارش را ببر!",
-                        color = muted,
-                        textAlign = TextAlign.Center,
-                        fontSize = 13.sp
-                    )
-                    Button(
-                        onClick = {
-                            val missing = recipe.prepIngredients.filterNot { it in collected }
-                            errors += missing.size
-                            attempts += missing.size
-                            stage = GameStage.SKEWER
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = green),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("رفتن به مرحله سیخ‌کردن", fontWeight = FontWeight.Bold)
-                    }
+                    Text("آماده  ${done.size} از ${targets.size}      •      خطا  $errors",color=ink,fontWeight=FontWeight.Bold)
                 }
-
-                GameStage.SKEWER -> {
-                    GameTopBar(
-                        title = "مرحله ۲ از ۳ | سیخ‌کردن",
-                        subtitle = "مواد را دقیقاً به ترتیب سفارش روی سیخ بگذار",
-                        onHelp = { helpOpen = true }
-                    )
-                    ProgressSteps(active = 2)
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.88f)),
-                        shape = RoundedCornerShape(24.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Text("سیخ کباب تو", color = ink, fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                recipe.skewerSequence.forEachIndexed { index, _ ->
-                                    val selected = skewered.getOrNull(index)
-                                    Box(
-                                        modifier = Modifier
-                                            .padding(horizontal = 2.dp)
-                                            .size(38.dp)
-                                            .background(
-                                                if (selected == null) Color(0xFFFFE8C7) else Color(0xFFFFD08A),
-                                                CircleShape
-                                            )
-                                            .border(1.dp, Color(0xFFD59A54), CircleShape),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            selected?.let { foodById[it]?.emoji } ?: "＋",
-                                            fontSize = 21.sp
-                                        )
-                                    }
-                                }
-                            }
-                            val nextIngredient = recipe.skewerSequence.getOrNull(skewered.size)
-                            Text(
-                                if (nextIngredient != null) {
-                                    "الان انتخاب کن: ${foodById[nextIngredient]?.emoji} ${foodById[nextIngredient]?.title}"
-                                } else "سیخ آماده است!",
-                                color = green,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text("مواد را از سینی زیر انتخاب کن:", color = muted, fontSize = 13.sp)
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.Center
-                            ) {
-                                recipe.skewerChoices.forEach { id ->
-                                    val food = foodById[id] ?: foods.first()
-                                    Card(
-                                        onClick = {
-                                            if (skewered.size < recipe.skewerSequence.size) {
-                                                attempts += 1
-                                                if (id == recipe.skewerSequence[skewered.size]) {
-                                                    skewered.add(id)
-                                                    if (skewered.size == recipe.skewerSequence.size) {
-                                                        stage = GameStage.GRILL
-                                                    }
-                                                } else {
-                                                    errors += 1
-                                                }
-                                            }
-                                        },
-                                        modifier = Modifier
-                                            .padding(3.dp)
-                                            .weight(1f)
-                                            .animateContentSize(),
-                                        shape = RoundedCornerShape(16.dp),
-                                        colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF3DF)),
-                                        border = BorderStroke(1.dp, Color(0xFFE7B77E))
-                                    ) {
-                                        Column(
-                                            modifier = Modifier.padding(vertical = 10.dp, horizontal = 2.dp),
-                                            horizontalAlignment = Alignment.CenterHorizontally
-                                        ) {
-                                            Text(food.emoji, fontSize = 25.sp)
-                                            Text(
-                                                food.title,
-                                                fontSize = 10.sp,
-                                                color = ink,
-                                                textAlign = TextAlign.Center,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                            Text(
-                                "خطاها: $errors",
-                                color = if (errors > 0) darkOrange else green,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-                    Text(
-                        "ترتیب مهم است؛ انتخاب اشتباه امتیاز دقت را کم می‌کند.",
-                        color = muted,
-                        textAlign = TextAlign.Center,
-                        fontSize = 13.sp
-                    )
-                }
-
                 GameStage.GRILL -> {
                     GameTopBar(
                         title = "مرحله ۳ از ۳ | پخت روی زغال",
@@ -622,7 +386,7 @@ private fun KebabMasterApp() {
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Text("🔥  🍢  🔥", fontSize = 48.sp)
+                            Grill(recipe,cookProgress,maxOf(fan,micLevel))
                             Text("کباب روی منقل است!", color = cream, fontWeight = FontWeight.Bold, fontSize = 20.sp)
                             Text("هرچه محکم‌تر و پیوسته‌تر فوت کنی، زودتر آماده می‌شود.", color = Color(0xFFFFD8A8), textAlign = TextAlign.Center)
                             LinearProgressIndicator(
@@ -658,8 +422,7 @@ private fun KebabMasterApp() {
                     }
                     Button(
                         onClick = {
-                            cookProgress = (cookProgress + 0.035f).coerceAtMost(1f)
-                            if (cookProgress >= 1f) finishGame()
+                            fan=minOf(1f,fan+.52f)
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = darkOrange),
                         modifier = Modifier.fillMaxWidth()
@@ -710,7 +473,7 @@ private fun HomeScreen(
     Text("K E B A B   M A S T E R", color = darkOrange, fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.End,
+        horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
         ScorePill(title = "آخرین امتیاز", score = lastScore)
@@ -893,7 +656,7 @@ private fun RecipeHelpDialog(recipe: Recipe, onClose: () -> Unit) {
                 recipe.instructions.forEachIndexed { index, step ->
                     Text("${index + 1}. $step", color = ink, fontSize = 13.sp)
                 }
-                Text("زمان پیشنهادی پخت: حدود ${recipe.cookSeconds} ثانیه فوت مؤثر", color = darkOrange, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                Text("زمان داخل بازی: حدود ${recipe.cookSeconds} ثانیه فوت مؤثر", color = darkOrange, fontWeight = FontWeight.Bold, fontSize = 12.sp)
             }
         },
         confirmButton = {
@@ -961,5 +724,162 @@ private fun ResultStat(title: String, value: String) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(value, color = ink, fontWeight = FontWeight.ExtraBold, fontSize = 18.sp)
         Text(title, color = muted, fontSize = 11.sp)
+    }
+}
+
+@Composable
+private fun Arena(recipe: Recipe, cut: Boolean, paused: Boolean, done: List<String>, modifier: Modifier,
+                  onHit: (String?) -> Unit) {
+    val hit by rememberUpdatedState(onHit)
+    val current by rememberUpdatedState(done)
+    val balls = remember { mutableStateListOf<FlyingFood>() }
+    var clock by remember { mutableFloatStateOf(0f) }
+    var launch by remember { mutableFloatStateOf(0f) }
+    var tool by remember { mutableFloatStateOf(.5f) }
+    var tip by remember { mutableStateOf(Offset.Unspecified) }
+    var start by remember { mutableStateOf(Offset.Zero) }
+    var flash by remember { mutableFloatStateOf(-1f) }
+    var success by remember { mutableStateOf(false) }
+    var armed by remember { mutableStateOf(false) }
+    val paint = remember { android.graphics.Paint(3).apply { textAlign = android.graphics.Paint.Align.CENTER } }
+    fun score(id: String?) {
+        success = id != null && if (cut) id in recipe.prepIngredients && id !in current
+            else id == recipe.skewerSequence.getOrNull(current.size)
+        flash = clock
+        hit(id)
+    }
+    fun pos(f: FlyingFood): Offset {
+        val t = ((clock-f.y)/f.speed).coerceIn(0f,1.4f)
+        return Offset(.5f+(f.x-.5f)*minOf(1f,t*1.65f), .18f+.09f*t+.37f*t*t)
+    }
+    LaunchedEffect(paused) {
+        if (paused) return@LaunchedEffect
+        var previous = withFrameNanos { it }
+        while (true) {
+            val now = withFrameNanos { it }
+            clock += ((now-previous)/1e9f).coerceIn(0f,.06f)
+            previous = now
+            if (clock >= launch && balls.isEmpty()) {
+                val needed = if (cut) (recipe.prepIngredients-current.toSet()).randomOrNull()
+                    else recipe.skewerSequence.getOrNull(current.size)
+                if (needed == null) break
+                val choices = if (cut) distractors-recipe.prepIngredients.toSet() else recipe.skewerChoices-needed
+                val wave = (choices.shuffled().take(2)+needed).shuffled()
+                wave.forEachIndexed { i,id ->
+                    balls.add(FlyingFood(i,id,.18f+.32f*i,clock,2.15f-current.size*.105f))
+                }
+                launch = clock + balls.first().speed + .28f
+            }
+            if (balls.isEmpty()) continue
+            val y = pos(balls.first()).y
+            if (!cut && armed && y >= .635f) {
+                val ball = balls.firstOrNull { abs(it.x-tool)<.142f }
+                score(ball?.ingredientId)
+                balls.clear()
+            } else if (y > (if(cut) .94f else .73f)) {
+                score(null)
+                balls.clear()
+            }
+        }
+    }
+    Canvas(modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
+        .background(Brush.verticalGradient(listOf(Color(0xff19545A),Color(0xff0E3039))))
+        .pointerInput(paused) {
+            if (paused) return@pointerInput
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                var old = down.position
+                var point = old
+                do {
+                    if(!cut) {
+                        armed = true
+                        tool = (point.x/size.width).coerceIn(.1f,.9f)
+                    } else {
+                        start = old
+                        tip = point
+                        val v = point-old
+                        val ball = balls.firstOrNull {
+                            val p = pos(it)
+                            val d = Offset(p.x*size.width,p.y*size.height)-old
+                            val u = ((d.x*v.x+d.y*v.y)/maxOf(1f,v.getDistanceSquared())).coerceIn(0f,1f)
+                            p.y>.285f && (d-v*u).getDistance()<size.width*.114f
+                        }
+                        if(ball!=null) {
+                            balls.remove(ball)
+                            score(ball.ingredientId)
+                            if(success) { balls.clear(); launch = clock+.38f }
+                        }
+                    }
+                    old = point
+                    val change = awaitPointerEvent().changes.firstOrNull { it.id==down.id } ?: break
+                    change.consume()
+                    point = change.position
+                } while(change.pressed)
+                tip = Offset.Unspecified
+            }
+        }) {
+        val w=size.width
+        val h=size.height
+        fun label(s:String,x:Float,y:Float,r:Float) {
+            paint.textSize=r
+            paint.color=android.graphics.Color.WHITE
+            drawContext.canvas.nativeCanvas.drawText(s,x,y-(paint.ascent()+paint.descent())/2,paint)
+        }
+        for(i in 0..8) drawLine(Color.White.copy(.04f),Offset(i*w/8,0f),Offset(i*w/8,h),2f)
+        val bob=kotlin.math.sin(clock*5)*h*.013f
+        label("👨‍🍳",w*.5f,h*.115f+bob,minOf(h*.19f,w*.2f))
+        label("🤚",w*.61f,h*.17f-bob*2,w*.082f)
+        if(!cut) {
+            val x=tool*w
+            drawLine(Color.White.copy(.25f),Offset(0f,h*.64f),Offset(w,h*.64f),3f)
+            drawLine(Color(0xffe5edf3),Offset(x,h*.64f),Offset(x,h*.97f),w*.017f)
+            drawCircle(if(armed) Color(0xffffc552) else Color.Gray,w*.026f,Offset(x,h*.64f))
+            done.forEachIndexed { i,id -> label(foodById.getValue(id).emoji,x,h*(.889f-i*.036f),minOf(.09f*w,h*.072f)) }
+            label("✊",x,h*.946f,h*.099f)
+        }
+        for(f in balls) {
+            val p=pos(f)
+            val center=Offset(p.x*w,p.y*h)
+            val radius=w*minOf(.096f,.03f+p.y*.15f)
+            drawCircle(Color.Black.copy(.28f),radius,center+Offset(0f,6f))
+            drawCircle(cream,radius,center)
+            label(foodById.getValue(f.ingredientId).emoji,center.x,center.y,radius*1.3f)
+            if(p.y>.28f) label(foodById.getValue(f.ingredientId).title,center.x,center.y+radius*1.39f,w*.034f)
+        }
+        if(cut && tip!=Offset.Unspecified) {
+            drawLine(Color.White,start,tip,6f)
+            label("🔪",tip.x,tip.y,w*.145f)
+        }
+        val age=clock-flash
+        if(age<.4f) label(if(success) "⭐ عالی!" else "❌ خطا",w*.5f,h*(.45f-age*.25f),w*.08f)
+    }
+}
+
+@Composable
+private fun Grill(recipe: Recipe, progress: Float, heat: Float) {
+    val loop=rememberInfiniteTransition(label="fire")
+    val tick by loop.animateFloat(0f,1f,infiniteRepeatable(tween(1400,easing=androidx.compose.animation.core.LinearEasing)),label="embers")
+    val paint=remember { android.graphics.Paint(3).apply { textAlign=android.graphics.Paint.Align.CENTER } }
+    Canvas(Modifier.fillMaxWidth().height(125.dp)) {
+        val w=size.width
+        val h=size.height
+        val t=tick
+        for(i in 0..11) {
+            val x=(i+.5f)*w/12
+            val phase=(t+.347f*i)%1f
+            val r=w*.046f
+            drawCircle(Color(0xffff4513),r*(1.1f+heat*.3f),Offset(x,h*.83f))
+            drawCircle(Color(0xff27212b),r*.89f,Offset(x,h*.85f))
+            drawCircle(Color(0xffffb12c).copy(1f-phase),r*(.24f+heat*.19f),Offset(x+r*kotlin.math.sin(phase*6.28f),h*(.8f-phase*(.4f+.4f*heat))))
+        }
+        val y=h*(.4f+.04f*kotlin.math.sin(t*6.28f))
+        drawLine(Color.LightGray,Offset(0f,y),Offset(w,y),w*.022f)
+        val ids=recipe.skewerSequence
+        paint.textSize=minOf(w*.145f,h*.44f)
+        ids.forEachIndexed { i,id ->
+            val x=w*(.1f+.8f*i/(ids.size-1))
+            drawContext.canvas.nativeCanvas.drawText(foodById.getValue(id).emoji,x,y-(paint.ascent()+paint.descent())/2,paint)
+            drawCircle(Color(0xff8a350b).copy(progress*.5f),paint.textSize*.42f,Offset(x,y))
+        }
     }
 }
