@@ -60,7 +60,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.border
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
@@ -113,6 +112,7 @@ private val foods = listOf(
     Food("saffron", "زعفران", "🌼"),
     Food("minced", "گوشت چرخ‌کرده", "🥩"),
     Food("salt", "نمک", "🧂"),
+    Food("blackpepper", "فلفل سیاه", "🌶️"),
     Food("mushroom", "قارچ", "🍄"),
     Food("tomato", "گوجه", "🍅"),
     Food("oil", "روغن زیتون", "🫒"),
@@ -122,7 +122,7 @@ private val foods = listOf(
     Food("fish", "ماهی", "🐟")
 )
 private val foodById = foods.associateBy { it.id }
-private val distractors = listOf("banana", "cucumber", "bread", "fish", "mushroom", "tomato")
+private val distractors = listOf("banana", "cucumber", "bread", "fish", "mushroom", "tomato", "blackpepper")
 
 private val recipes = listOf(
     Recipe(
@@ -143,7 +143,7 @@ private val recipes = listOf(
         name = "کباب کوبیده",
         emoji = "🥩",
         subtitle = "کوبیده آبدار با پیاز و ادویه",
-        prepIngredients = listOf("minced", "onion", "salt", "pepper"),
+        prepIngredients = listOf("minced", "onion", "salt", "blackpepper"),
         skewerSequence = listOf("minced", "minced", "minced", "minced"),
         skewerChoices = listOf("minced", "chicken", "tomato", "mushroom"),
         instructions = listOf(
@@ -296,10 +296,11 @@ private fun KebabMasterApp() {
 
                 if (ticks % 15 == 0) {
                     val missing = recipe.prepIngredients.filterNot { it in collected }
+                    val wrongChoices = distractors.filterNot { it in recipe.prepIngredients }
                     val nextId = if (missing.isNotEmpty() && Random.nextFloat() < 0.62f) {
                         missing.random()
                     } else {
-                        distractors.random()
+                        wrongChoices.random()
                     }
                     flyingFoods.add(
                         FlyingFood(
@@ -413,14 +414,14 @@ private fun KebabMasterApp() {
                                 detectDragGestures(
                                     onDragStart = { point ->
                                         latestCutAt(
-                                            point.x / size.width.toFloat(),
+                                            1f - point.x / size.width.toFloat(),
                                             point.y / size.height.toFloat()
                                         )
                                     },
                                     onDrag = { change, _ ->
                                         change.consume()
                                         latestCutAt(
-                                            change.position.x / size.width.toFloat(),
+                                            1f - change.position.x / size.width.toFloat(),
                                             change.position.y / size.height.toFloat()
                                         )
                                     }
