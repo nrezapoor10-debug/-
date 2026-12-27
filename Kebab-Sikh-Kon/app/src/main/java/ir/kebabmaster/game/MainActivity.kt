@@ -44,6 +44,7 @@ class MainActivity:ComponentActivity(){
         })
     }
     override fun onResume(){ super.onResume(); board.active(true) }
+    override fun onDestroy(){board.releaseAudio();super.onDestroy()}
     override fun onPause(){ board.active(false);super.onPause() }
     override fun onWindowFocusChanged(focus:Boolean){
         super.onWindowFocusChanged(focus)
@@ -53,6 +54,30 @@ class MainActivity:ComponentActivity(){
 
 private class Kitchen(val host:MainActivity):View(host){
     private val prefs=host.getSharedPreferences("scores",Context.MODE_PRIVATE)
+    private val thresholds=intArrayOf(0,800,2000,3800,6200)
+    private var total=prefs.getInt("total",0)
+    private val rank get()=thresholds.indexOfLast{total>=it}
+    private var level=0
+    private var lives=3
+    private var combo=0
+    private var lost=false
+    private var recovery=0f
+    private val lanes get()=3+level/2
+    private val pitch get()=380f/lanes
+    private val duration get()=3.25f-level*.38f
+    private val nextGoal get()=thresholds.getOrNull(rank+1)?.let{"$total از $it"}?:"استاد • $total"
+    private var musicOn=prefs.getBoolean("music",true)
+    private var soundOn=prefs.getBoolean("sound",true)
+    private val track=android.media.MediaPlayer.create(host,R.raw.bazaar)?.apply{
+        isLooping=true
+        setVolume(.44f,.44f)
+    }
+    private val pool=android.media.SoundPool.Builder().setMaxStreams(5).build()
+    private val hit=pool.load(host,R.raw.chop,1)
+    private fun sound(rate:Float=1f,vol:Float=1f){
+        if(soundOn && visibleGame) pool.play(hit,vol,vol,1,0,rate)
+    }
+    fun releaseAudio(){track?.release();pool.release()}
     private var last=prefs.getInt("last",0)
     private var best=prefs.getInt("best",0)
     private val room=BitmapFactory.decodeResource(resources,R.drawable.kitchen)
@@ -109,11 +134,25 @@ private class Kitchen(val host:MainActivity):View(host){
     private var boost=0f
     private var resultBest=false
     private fun fa(v:Any)=v.toString().map{if(it in '0'..'9') '۰'+(it-'0') else it}.joinToString("")
+    private fun describe(){
+        contentDescription=when(stage){
+            0->"کباب سیخ کن، سطح "+(rank+1)
+            1,2->"مرحله $stage، هدف "+labels[target]+"، ستون "+(lane+1)+" از چپ، جان $lives"
+            3->"پخت روی زغال"
+            else->if(lost)"پایان بازی" else "سفارش آماده شد"
+        }
+    }
     private fun sync(){
+        describe()
         val run=stage==3 && visibleGame && !dialog && placed && host.checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED
         if(run!=listening){
             listening=run
             if(run) mic.start(host.lifecycleScope){volume=it} else {mic.stop();volume=0f}
+        }
+        track?.let{
+            if(visibleGame && musicOn && !dialog && !listening){
+                if(!it.isPlaying)it.start()
+            }else if(it.isPlaying)it.pause()
         }
         previous=0
         invalidate()
@@ -126,7 +165,7 @@ private class Kitchen(val host:MainActivity):View(host){
     }
     private fun help(pause:Boolean=false){
         dialog=true;down=false;tail.clear();sync()
-        val message="مواد اصلی\n"+order.prep.joinToString("، "){labels[it]}+
+        val message="سه جان داری. هر سه انتخاب درست پیاپی، یک جان ازدست‌رفته را برمی‌گرداند. قبل از پایان نوار، مادهٔ لازم را انتخاب کن. در مرحلهٔ سیخ، زیر هدف بزن یا انگشتت را بکش.\n\nمواد اصلی\n"+order.prep.joinToString("، "){labels[it]}+
             "\n\nروش تهیه\n"+order.steps+"\n\nترتیب در بازی\n"+order.stick.joinToString("، "){labels[it]}+
             "\n\nزمان پخت بازی نمایشی است."
         val a=AlertDialog.Builder(host).setTitle(if(pause)"توقف بازی" else order.name)
@@ -136,30 +175,57 @@ private class Kitchen(val host:MainActivity):View(host){
         a.setOnDismissListener{dialog=false;sync()}.show()
     }
     private fun start(){
+        lost=false;lives=3;combo=0;level=rank;recovery=0f;aiming=false
         time=0f;mistakes=0;hits=0;done.clear();num=0;stage=1;flash=0f
         heat=0f;cook=0f;placed=false;turned=false;boost=0f;flipping=0f;aim=200f
-        serve();sync()
+        serve();travel=-.16f;sync()
     }
     private fun serve(){
         travel=0f
         target=if(stage==1) order.prep.filterNot{it in done}.random() else order.stick[num]
         val avoid=if(stage==1)order.prep else listOf(target)
-        val options=labels.indices.filterNot{it in avoid}.shuffled().take(2).toMutableList()
-        lane=(0..2).filter{it!=lane}.random()
+        val poolIds=(listOf(0,1,2,3,4,5,6,7,14,15,8,9,10,11,12,13).take(10+level*2)+order.prep)
+            .distinct().filterNot{it in avoid}
+        val options=poolIds.shuffled().take(lanes-1).toMutableList()
+        lane=(0 until lanes).filter{it!=lane}.random()
         options.add(lane,target)
-        tray=options
+        tray=options;describe()
+        aiming=down && stage==2
     }
-    private fun x(i:Int)=200f+(i-1)*128f*min(1f,max(0f,travel)*2f)
-    private fun y()=330f+max(0f,travel)*(if(stage==1) 282f else 256f)
-    private fun radius()=25f+26f*travel.coerceIn(0f,1f)
+    private fun x(i:Int):Float{
+        val spread=(travel/.38f).coerceIn(0f,1f)
+        return 188f+(12f+(i-(lanes-1)*.5f)*pitch)*spread
+    }
+    private fun y():Float{
+        val t=max(0f,travel)
+        return 321f+(.63f*t+.37f*t*t)*(if(stage==1)298f else 265f)
+    }
+    private fun radius()=min(pitch*.43f,18f+travel.coerceIn(0f,1f)*37f)
+    private fun finishRound(win:Boolean){
+        lost=!win
+        last=if(win)((600-4*time).coerceAtLeast(0f)+400f*hits/(hits+mistakes)).roundToInt() else 0
+        total+=last
+        resultBest=last>best;best=max(best,last)
+        prefs.edit().putInt("last",last).putInt("best",best).putInt("total",total).apply()
+        stage=4;down=false;tail.clear();sync()
+        sound(if(win)1.8f else .5f)
+    }
     private fun resolve(i:Int){
-        if(travel<.32f||stage !in 1..2)return
+        if(travel<.29f||stage !in 1..2)return
         val good=i==lane
-        fx=x(i);fy=y();flash=.48f;piece=if(good && stage==1)target else -1
+        fx=x(if(i<0)lane else i);fy=y();flash=.48f;piece=if(good && stage==1)target else -1
         performHapticFeedback(if(good)HapticFeedbackConstants.KEYBOARD_TAP else HapticFeedbackConstants.LONG_PRESS)
-        playSoundEffect(if(good)SoundEffectConstants.CLICK else SoundEffectConstants.NAVIGATION_DOWN)
-        if(!good){mistakes++;note="این یکی نیست"; serve();travel=-.24f;return}
-        hits++;note="آفرین"
+        sound(if(good) 1f+combo*.15f else .58f)
+        if(!good){
+            mistakes++;lives--;combo=0;note=if(i<0)"از دست رفت!" else "انتخاب اشتباه"
+            if(lives==0){finishRound(false);return}
+            serve();travel=-.16f;return
+        }
+        hits++;combo++;note="آفرین!"
+        if(combo==3){
+            combo=0
+            if(lives<3){lives++;recovery=.8f;note="یک جان اضافه!"}else note="سه‌تایی!"
+        }
         if(stage==1){
             done.add(target)
             if(done.size==order.prep.size){stage=2;aiming=false;note="سیخ را حرکت بده";down=false;tail.clear()}
@@ -167,32 +233,25 @@ private class Kitchen(val host:MainActivity):View(host){
             num++
             if(num==order.stick.size){stage=3;down=false;flash=0f;sync();return}
         }
-        serve();travel=-.28f
+        serve();travel=if(stage==2 && num==0)-.34f else -.09f
     }
     private fun tick(dt:Float){
         clock+=dt;flash-=dt;flipping-=dt
         if(stage in 1..3)time+=dt
-        if(stage==1) travel=min(1f,travel+dt*.78f)
-        if(stage==2){
-            if(!aiming && travel>.48f)return
-            travel+=dt/(2.6f-num*.16f)
+        recovery-=dt
+        if(stage in 1..2){
+            travel+=dt/duration
             if(travel>=1f){
-                aiming=false
-                val i=(0..2).minBy{abs(aim-x(it))}
-                if(abs(aim-x(i))<=54f)resolve(i) else {serve();travel=-.12f}
+                val i=tray.indices.minBy{abs(aim-x(it))}
+                if(stage==2 && aiming && abs(aim-x(i))<=pitch*.48f)resolve(i) else resolve(-1)
             }
         }
         if(stage==3 && placed){
             val power=((volume-.065f)*1.65f).coerceIn(0f,1f)
             boost=max(0f,boost-dt*1.6f)
             heat+=(max(power,boost)-heat)*min(1f,dt*5f)
-            cook=min(if(turned)1f else .5f,cook+dt*(.018f+heat*.117f))
-            if(cook>=1f){
-                last=((600-4*time).coerceAtLeast(0f)+400f*hits/(hits+mistakes)).roundToInt()
-                resultBest=last>best;best=max(best,last)
-                prefs.edit().putInt("last",last).putInt("best",best).apply()
-                stage=4;sync()
-            }
+            cook=min(if(turned)1f else .5f,cook+dt*heat/(5.5f+level*1.55f))
+            if(cook>=1f)finishRound(true)
         }
     }
 
@@ -236,27 +295,44 @@ private class Kitchen(val host:MainActivity):View(host){
         word(if(stage==0)"$last" else when(stage){1->"انتخاب مواد اولیه";2->"سیخ کردن";else->"پخت روی زغال"},327f,79f,if(stage==0)21f else 15f,milk,114f)
         word(if(stage==0)"$best" else "${time.toInt()} ثانیه  •  $mistakes",73f,79f,if(stage==0)21f else 14f,milk,111f)
         btn("؟",36f,131f,46f)
-        if(stage in 1..3)btn("Ⅱ",364f,131f,46f)
+        if(stage in 1..3){
+            btn("Ⅱ",364f,131f,46f)
+            box(12f,171f,72f,55f,0xdb271510.toInt())
+            word("سطح ${level+1}",48f,185f,14f,honey)
+            word("♥".repeat(lives),48f,208f,20f,if(recovery>0)honey else 0xffff6962.toInt())
+            box(318f,173f,70f,51f,0xdb271510.toInt())
+            word("پیاپی",353f,186f,13f,honey)
+            word("$combo از ۳",353f,207f,14f)
+        }else{
+            btn(if(musicOn)"آهنگ ✓" else "آهنگ ×",344f,131f,90f)
+            btn(if(soundOn)"ضربه ✓" else "ضربه ×",344f,190f,90f)
+        }
     }
     private fun Canvas.home(){
         box(34f,357f,332f,333f,0xb632160c.toInt(),32f)
         word("کباب سیخ کن",200f,393f,34f,honey)
-        word("سفارش ${index+1} از ${menu.size}",200f,438f,15f)
+        word("سطح ${rank+1}    •    $nextGoal امتیاز",200f,434f,16f)
         word(order.name,200f,489f,27f,milk,218f)
         btn("‹",73f,489f,48f);btn("›",327f,489f,48f)
         order.prep.forEachIndexed{i,id->item(id,200f+(i-(order.prep.size-1)/2f)*54f,552f+sin(clock*3+i)*3,27f)}
+        box(78f,588f,244f,6f,espresso)
+        box(78f,588f,244f*(if(rank==4)1f else (total-thresholds[rank]).toFloat()/(thresholds[rank+1]-thresholds[rank])),6f,honey)
+        word("سفارش ${index+1} از ${menu.size}",200f,672f,13f)
         btn("شروع بازی",200f,632f,244f,true)
         btn("دستور پخت",200f,731f,162f)
     }
     private fun Canvas.table(){
         val slicing=stage==1
-        if(travel>=0f)for(i in 0..2){
+        val left=1f-travel.coerceIn(0f,1f)
+        box(25f,704f,350f,7f,espresso)
+        box(25f,704f,350f*left,7f,if(left<.28f)0xffff4433.toInt() else honey)
+        if(travel>=0f)for(i in tray.indices){
             val a=x(i);val b=y()
-            save();translate(a,b);rotate((1-travel)*35*(i-1))
+            save();translate(a,b);rotate((1-travel)*35*(i-(lanes-1)*.5f))
             item(tray[i],0f,0f,radius());restore()
-            if(travel>.39f){
-                box(a-53,b+radius(),106f,26f,0xc42d130d.toInt())
-                word(labels[tray[i]],a,b+radius()+13,14f,milk,98f)
+            if(travel>.34f){
+                box(a-pitch*.43f,b+radius(),pitch*.86f,24f,0xc42d130d.toInt())
+                word(labels[tray[i]],a,b+radius()+13,14f,milk,pitch*.8f)
             }
         }
         if(!slicing){
@@ -298,7 +374,7 @@ private class Kitchen(val host:MainActivity):View(host){
             box(-7f,50f,14f,40f,espresso);restore()
         }
         box(13f,717f,374f,53f,0xee3c1c12.toInt(),23f)
-        word(if(slicing)"روی یکی از مواد فهرست، انگشت بکش" else "نوک سیخ را زیر «"+labels[target]+"» نگه دار",200f,743f,17f,milk,352f)
+        word(if(slicing)"قبل از پایان نوار، مادهٔ لازم را بزن یا ببر" else "نوک سیخ را زیر «"+labels[target]+"» نگه دار",200f,743f,17f,milk,352f)
     }
     private fun Canvas.grill(){
         box(14f,429f,372f,191f,0xff5c5451.toInt(),24f)
@@ -354,10 +430,10 @@ private class Kitchen(val host:MainActivity):View(host){
             3->c.grill()
             4->with(c){
                 box(26f,351f,348f,377f,0xe836170c.toInt(),27f)
-                word(if(resultBest)"رکورد تازه!" else "سفارش آماده شد",200f,393f,27f,honey)
-                word(order.name,200f,443f,21f)
+                word(when{lost->"جان‌ها تمام شد!";rank>level->"سطح ${rank+1} باز شد!";resultBest->"رکورد تازه!";else->"سفارش آماده شد"},200f,393f,27f,honey)
+                word("سطح ${rank+1}   •   $nextGoal امتیاز",200f,443f,17f)
                 word("$last از ۱۰۰۰",200f,504f,36f,honey)
-                word("زمان ${time.toInt()} ثانیه   •   دقت ${100*hits/(hits+mistakes)}٪",200f,559f,17f)
+                word("زمان ${time.toInt()} ثانیه   •   دقت ${100*hits/max(1,hits+mistakes)}٪",200f,559f,17f)
                 btn("دوباره",200f,619f,246f,true);btn("منوی اصلی",200f,681f,246f)
             }
         }
@@ -367,9 +443,9 @@ private class Kitchen(val host:MainActivity):View(host){
 
     private fun slice(a:Float,b:Float){
         tail.add(PointF(a,b));if(tail.size>9)tail.removeAt(0)
-        if(travel>=.32f && hypot(a-dx,b-dy)>9f){
+        if(travel>=.29f && hypot(a-dx,b-dy)>9f){
             val vx=a-px;val vy=b-py
-            for(i in 0..2){
+            for(i in tray.indices){
                 val u=(((x(i)-px)*vx+(y()-py)*vy)/max(1f,vx*vx+vy*vy)).coerceIn(0f,1f)
                 if(hypot(px+vx*u-x(i),py+vy*u-y())<radius()+7){
                     resolve(i);break
@@ -383,8 +459,18 @@ private class Kitchen(val host:MainActivity):View(host){
         if(dialog)return true
         when(e.actionMasked){
             MotionEvent.ACTION_DOWN->{
+                if(stage==0 && a>292 && b in 104f..218f){
+                    if(b<161f)musicOn=!musicOn else soundOn=!soundOn
+                    prefs.edit().putBoolean("music",musicOn).putBoolean("sound",soundOn).apply()
+                    sound();sync();return true
+                }
+                if(stage==0||stage==4||stage==3)sound(1.38f,.55f)
                 if(stage!=4 && b in 102f..163f && a<66){help();return true}
                 if(stage in 1..3 && b in 102f..163f && a>334){help(true);return true}
+                if(stage==1 && travel>=.29f){
+                    val i=tray.indices.minBy{abs(x(it)-a)}
+                    if(hypot(a-x(i),b-y())<=radius()+8){resolve(i);down=false;return true}
+                }
                 down=true;dx=a;dy=b;px=a;py=b;tail.clear();tail.add(PointF(a,b))
                 if(stage==2 && b>304){aiming=true;aim=a.coerceIn(43f,357f)}
             }

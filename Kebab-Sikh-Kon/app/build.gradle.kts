@@ -8,11 +8,11 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "ir.kebabmaster.game.v2"
+        applicationId = "ir.kebabmaster.game.v3"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.0.0-beta"
+        versionCode = 4
+        versionName = "3.0.0-beta"
     }
 
     buildFeatures {
