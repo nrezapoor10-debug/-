@@ -1,0 +1,110 @@
+name: Kebab Android
+on:
+  push:
+    branches: [kebab-apk-v3]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: bash gradlew -p Kebab-Sikh-Kon :app:assembleDebug --console=plain
+      - run: |
+          cp Kebab-Sikh-Kon/app/build/outputs/apk/debug/app-debug.apk Kebab-Sikh-Kon.apk
+          "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/apksigner" verify Kebab-Sikh-Kon.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kebab-Sikh-Kon
+          path: Kebab-Sikh-Kon.apk
+          if-no-files-found: error
+  download:
+    needs: build
+    if: github.event.head_commit.message == 'Publish Kebab 3.0 beta APK'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Kebab-Sikh-Kon
+      - name: Publish verified game APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -e
+          SDK="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          "$SDK/apksigner" verify Kebab-Sikh-Kon.apk
+          "$SDK/aapt" dump badging Kebab-Sikh-Kon.apk | grep "^package: name='ir.kebabmaster.game.v3'"
+          unzip -l Kebab-Sikh-Kon.apk | grep -E '(kitchen|launcher|ingredients).webp'
+          for f in bazaar chop; do unzip -l Kebab-Sikh-Kon.apk | grep "raw/$f.ogg"; done
+          sha256sum Kebab-Sikh-Kon.apk > SHA256SUMS.txt
+          gh release create kebab-v3.0-beta Kebab-Sikh-Kon.apk SHA256SUMS.txt --target "$GITHUB_SHA" --prerelease --title "کباب سیخ کن | نسخه آزمایشی ۳.۰" --notes "اندروید ۸ به بالا • نسخه آزمایشی با امضای دیباگ • دسترسی میکروفون اختیاری است."
+          gh release download kebab-v3.0-beta -p Kebab-Sikh-Kon.apk -D check
+          cmp Kebab-Sikh-Kon.apk check/Kebab-Sikh-Kon.apk
+          gh release view kebab-v3.0-beta --json assets --jq '.assets[].url'
+  device:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Kebab-Sikh-Kon
+      - name: Boot Android 33
+        run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          sudo setfacl -m u:$USER:rw /dev/kvm
+          sdkmanager "system-images;android-33;google_apis;x86_64" "emulator"
+          export ANDROID_AVD_HOME="$HOME/.android/avd"
+          export ANDROID_USER_HOME="$HOME/.android"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd -n test -k "system-images;android-33;google_apis;x86_64"
+          find "$HOME" -name test.ini | head
+          emulator -list-avds
+          adb start-server
+          nohup "$ANDROID_HOME/emulator/emulator" -avd test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader -no-metrics -no-boot-anim -memory 2048 -no-snapshot-save > /tmp/emu.log 2>&1 &
+          cp Kebab-Sikh-Kon.apk /tmp/game.apk
+          tail -30 /tmp/emu.log
+          timeout 45 adb wait-for-device
+          timeout 75 bash -c 'until adb shell getprop sys.boot_completed | grep -q 1; do sleep 2; done'
+          adb shell wm size 800x1600
+          adb shell input keyevent 82
+          adb install /tmp/game.apk
+          adb shell am start -W -n ir.kebabmaster.game.v3/ir.kebabmaster.game.MainActivity
+          sleep 3
+          adb exec-out screencap -p > home.png
+          adb shell input tap 400 1264
+          sleep 3
+          adb exec-out screencap -p > board.png
+          adb shell input swipe 40 1224 770 1224 300
+          sleep 2
+          adb shell input tap 72 262
+          sleep 1
+          adb shell uiautomator dump /sdcard/display.xml
+          adb shell cat /sdcard/display.xml | grep -o 'جوجه زعفرانی'
+          adb shell pidof ir.kebabmaster.game.v3
+          adb shell input keyevent 4
+          sleep 1
+          adb shell dumpsys window | grep mCurrentFocus | grep ir.kebabmaster.game.v3
+          sleep 12
+          adb exec-out screencap -p > end.png
+          adb shell uiautomator dump /sdcard/end.xml
+          adb shell cat /sdcard/end.xml | grep -o 'پایان بازی'
+          adb shell input tap 400 1238
+          sleep 1
+          adb shell uiautomator dump /sdcard/retry.xml
+          adb shell cat /sdcard/retry.xml | grep -o 'مرحله 1'
+          if adb logcat -b crash -d | grep 'Process: ir.kebabmaster.game.v3'; then exit 1; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kebab-screens
+          path: '*.png'
