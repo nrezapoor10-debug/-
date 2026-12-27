@@ -1,0 +1,53 @@
+name: Kebab device smoke test
+on:
+  push:
+    branches: [kebab-v2-screen-check]
+permissions:
+  contents: read
+jobs:
+  device:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Boot Android 33
+        run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          sudo setfacl -m u:$USER:rw /dev/kvm
+          sdkmanager "system-images;android-33;google_apis;x86_64" "emulator"
+          echo no | avdmanager create avd -n test -k "system-images;android-33;google_apis;x86_64"
+          nohup emulator -avd test -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > /tmp/emu.log 2>&1 &
+          bash gradlew -p Kebab-Sikh-Kon :app:assembleDebug --console=plain
+          adb wait-for-device
+          until adb shell getprop sys.boot_completed | grep -q 1; do sleep 2; done
+          adb shell wm size 800x1600
+          adb shell input keyevent 82
+          adb install Kebab-Sikh-Kon/app/build/outputs/apk/debug/app-debug.apk
+          adb shell am start -W -n ir.kebabmaster.game.v2/ir.kebabmaster.game.MainActivity
+          sleep 3
+          adb exec-out screencap -p > home.png
+          adb shell input tap 400 1264
+          sleep 3
+          adb exec-out screencap -p > board.png
+          adb shell input swipe 40 1224 770 1224 300
+          sleep 2
+          adb shell input tap 72 262
+          sleep 1
+          adb shell uiautomator dump /sdcard/display.xml
+          adb shell cat /sdcard/display.xml | grep -o 'جوجه زعفرانی'
+          adb shell pidof ir.kebabmaster.game.v2
+          adb shell input keyevent 4
+          sleep 1
+          adb shell dumpsys window | grep mCurrentFocus | grep ir.kebabmaster.game.v2
+          if adb logcat -b crash -d | grep 'Process: ir.kebabmaster.game.v2'; then exit 1; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kebab-screens
+          path: '*.png'
