@@ -1,0 +1,26 @@
+name: Kebab Android
+on:
+  push:
+    branches: [kebab-apk-v1-1]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: bash gradlew -p Kebab-Sikh-Kon :app:assembleDebug --console=plain
+      - run: |
+          cp Kebab-Sikh-Kon/app/build/outputs/apk/debug/app-debug.apk Kebab-Sikh-Kon.apk
+          "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/apksigner" verify Kebab-Sikh-Kon.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kebab-Sikh-Kon
+          path: Kebab-Sikh-Kon.apk
+          if-no-files-found: error
