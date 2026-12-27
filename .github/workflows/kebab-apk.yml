@@ -1,0 +1,51 @@
+name: Kebab Android
+on:
+  push:
+    branches: [kebab-apk-v2]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: bash gradlew -p Kebab-Sikh-Kon :app:assembleDebug --console=plain
+      - run: |
+          cp Kebab-Sikh-Kon/app/build/outputs/apk/debug/app-debug.apk Kebab-Sikh-Kon.apk
+          "$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)/apksigner" verify Kebab-Sikh-Kon.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kebab-Sikh-Kon
+          path: Kebab-Sikh-Kon.apk
+          if-no-files-found: error
+  download:
+    needs: build
+    if: github.event.head_commit.message == 'Publish Kebab 2.0 beta APK'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Kebab-Sikh-Kon
+      - name: Publish verified game APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -e
+          SDK="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          "$SDK/apksigner" verify Kebab-Sikh-Kon.apk
+          "$SDK/aapt" dump badging Kebab-Sikh-Kon.apk | grep "^package: name='ir.kebabmaster.game.v2'"
+          unzip -l Kebab-Sikh-Kon.apk | grep -E '(kitchen|launcher|ingredients).webp'
+          sha256sum Kebab-Sikh-Kon.apk > SHA256SUMS.txt
+          gh release create kebab-v2.0-beta Kebab-Sikh-Kon.apk SHA256SUMS.txt --target "$GITHUB_SHA" --prerelease --title "کباب سیخ کن | نسخه آزمایشی ۲.۰" --notes "اندروید ۸ به بالا • نسخه آزمایشی با امضای دیباگ • دسترسی میکروفون اختیاری است."
+          gh release download kebab-v2.0-beta -p Kebab-Sikh-Kon.apk -D check
+          cmp Kebab-Sikh-Kon.apk check/Kebab-Sikh-Kon.apk
+          gh release view kebab-v2.0-beta --json assets --jq '.assets[].url'
