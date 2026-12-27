@@ -1,0 +1,33 @@
+name: Kebab Android
+on:
+  push:
+    branches: [kebab-apk-v1]
+permissions:
+  contents: read
+jobs:
+  game:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+      - run: gradle -p Kebab-Sikh-Kon :app:assembleDebug
+      - name: Verify game package and signature
+        run: |
+          apk=Kebab-Sikh-Kon/app/build/outputs/apk/debug/app-debug.apk
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$bt/apksigner" verify "$apk"
+          "$bt/aapt" dump badging "$apk" | grep "package: name='ir.kebabmaster.game'"
+          cp "$apk" Kebab-Sikh-Kon.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Kebab-Sikh-Kon
+          path: Kebab-Sikh-Kon.apk
+          if-no-files-found: error
